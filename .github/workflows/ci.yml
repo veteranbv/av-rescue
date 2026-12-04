@@ -61,6 +61,10 @@ jobs:
               tests/*)
                 code=true
                 ;;
+              .github/ci-requirements.*)
+                workflows=true
+                code=true
+                ;;
               .github/*)
                 workflows=true
                 ;;
@@ -86,10 +90,18 @@ jobs:
 
   quality:
     needs: [changes]
-    if: needs.changes.outputs.docs_only != 'true'
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Require path classification to succeed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::changes job did not succeed (${CHANGES_RESULT})"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
