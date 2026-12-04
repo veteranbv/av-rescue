@@ -30,8 +30,12 @@ Required checks are `quality` and `review-gate`. `review-gate` comes from
 the default branch's copy with a read-only token and never runs pull request
 code, so a pull request cannot rewrite it. Protection pins the check to the
 GitHub Actions app, not that workflow, so a pull request could still add a
-same-named job; merge only through the owner's qualification tooling, which
-counts the trusted run alone. No AI attribution in commits, titles or
+same-named job; merge substantive PRs only through the owner's qualification
+tooling, which counts the trusted run alone. Dependabot minor and patch PRs
+are the sole exception and may arm GitHub auto-merge via
+`.github/workflows/dependabot-auto-merge.yml` (metadata-only
+`pull_request_target`, never checking out PR code); `.github/` updates still
+require owner-requested review before auto-merge completes. No AI attribution in commits, titles or
 descriptions, and commits come from a person's identity, not an app or bot
 account (Dependabot excepted); `review-gate` rejects both.
 
