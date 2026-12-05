@@ -68,3 +68,4 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
 | Mistake | Check |
 | --- | --- |
 | SIGTERM leaves intermediate audio or a partial export | `tests/test_termination.py` |
+| An unpinned Hub download can change model weights | `tests/test_pinned_downloads.py` |
