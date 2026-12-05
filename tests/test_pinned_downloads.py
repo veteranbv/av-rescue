@@ -34,6 +34,19 @@ def _callee(call: ast.Call) -> str | None:
     return None
 
 
+def _download_names(tree: ast.Module) -> set[str]:
+    """Callees that download weights, including `import hf_hub_download as other`."""
+    names = set(DOWNLOADS)
+    for node in tree.body:
+        if not isinstance(node, (ast.ImportFrom, ast.Import)):
+            continue
+        for alias in node.names:
+            leaf = alias.name.rpartition(".")[2]
+            if leaf in DOWNLOADS and alias.asname:
+                names.add(alias.asname)
+    return names
+
+
 def _strings(tree: ast.AST) -> dict[str, str]:
     bound: dict[str, str] = {}
     for node in tree.body if isinstance(tree, ast.Module) else []:
@@ -52,9 +65,10 @@ def unpinned_downloads(source: str, filename: str = "<snippet>") -> list[str]:
     """Lines that download weights without a full commit revision."""
     tree = ast.parse(source)
     bound = _strings(tree)
+    names = _download_names(tree)
     findings = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _callee(node) not in DOWNLOADS:
+        if not isinstance(node, ast.Call) or _callee(node) not in names:
             continue
         revision = next(
             (kw.value for kw in node.keywords if kw.arg == "revision"), None
@@ -101,3 +115,13 @@ def test_branch_name_revision_is_rejected():
     source = 'hf_hub_download("org/repo", "weights.pt", revision="main")\n'
     (finding,) = unpinned_downloads(source, "restore/sidon.py")
     assert "not a 40-hex commit" in finding
+
+
+def test_renamed_download_is_rejected():
+    source = (
+        "from huggingface_hub import hf_hub_download as fetch\n"
+        'fetch("org/repo", "weights.pt")\n'
+    )
+    (finding,) = unpinned_downloads(source, "restore/sidon.py")
+    assert "fetch()" in finding
+    assert "revision=<40-hex commit>" in finding

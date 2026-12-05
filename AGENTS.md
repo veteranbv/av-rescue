@@ -62,9 +62,3 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
   for real recordings or private content.
 - Start the summary with the number of findings; say plainly when nothing
   needs fixing.
-
-## Enforced rules
-
-| Mistake | Check |
-| --- | --- |
-| An unpinned Hub download can change model weights | `tests/test_pinned_downloads.py` |
