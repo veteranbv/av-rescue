@@ -40,8 +40,6 @@ import torchaudio.functional as AF
 import transformers
 from huggingface_hub import hf_hub_download
 
-# Model files are pinned to the commits this script was tested with, so a
-# change upstream cannot swap in different code-bearing TorchScript files.
 REPO = "sarulab-speech/sidon-v0.1"
 REPO_REVISION = "b3b02d8bbd55fdbc410e6e46e76ef95ace4fbf52"
 FEATURE_MODEL = "facebook/w2v-bert-2.0"
