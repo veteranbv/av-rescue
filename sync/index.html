@@ -208,7 +208,6 @@ const S = {
   lead: 0, settleAt: 0, starting: false,
 };
 
-// ---- formatting -------------------------------------------------------------
 function clock(t, ms = true) {
   if (!Number.isFinite(t)) return "…";
   const sign = t < 0 ? "−" : "";
@@ -223,7 +222,6 @@ function span(t) {
 }
 function setMsg(el, text, kind = "") { el.textContent = text; el.className = "msg " + kind; }
 
-// ---- sync model: audio_time = rate * video_time + offset ---------------------
 function fit(anchors) {
   if (!anchors.length) return null;
   const [p, q] = anchors;
@@ -267,7 +265,6 @@ function setAnchors(next, { save = true } = {}) {
   return true;
 }
 
-// ---- server ---------------------------------------------------------------------
 async function api(path, options = {}) {
   const init = { ...options, headers: { "Content-Type": "application/json" } };
   if (options.body) init.body = JSON.stringify(options.body);
@@ -305,7 +302,6 @@ window.addEventListener("pagehide", () => {
                        body: JSON.stringify(S.pendingSave) });
 });
 
-// ---- loading ----------------------------------------------------------------------
 async function init() {
   const data = await api("/api/media");
   S.media = data.media; S.envRate = data.envRate;
@@ -367,7 +363,6 @@ async function chooseAudio(audio) {
   setMode(S.anchors.length ? "locked" : "find");
 }
 
-// ---- playback -------------------------------------------------------------------------
 function applyMonitor() {
   const camera = S.video?.hasAudio && S.monitor !== "new";
   vid.muted = !camera;
@@ -447,7 +442,6 @@ function lockHere() {
   }
 }
 
-// ---- drawing ------------------------------------------------------------------------
 let palette = {};
 const css = (name) =>
   (palette[name] ??= getComputedStyle(document.documentElement).getPropertyValue(name).trim());
@@ -634,8 +628,6 @@ function frame() {
   }
 }
 
-// ---- pointer interaction -----------------------------------------------------------------
-// onStart(x, y, width) returns a move handler, called with (dx, x), or null.
 function drag(canvas, onStart) {
   canvas.addEventListener("pointerdown", (e) => {
     const rect = canvas.getBoundingClientRect();
@@ -685,7 +677,6 @@ function slide(seconds) {
   setAnchors(shiftAt(S.anchors, vid.currentTime, -seconds * model().rate));
 }
 
-// ---- controls -------------------------------------------------------------------------------
 $("videoSel").onchange = (e) => chooseVideo(S.media.find((m) => m.id === e.target.value));
 $("audioSel").onchange = (e) => chooseAudio(S.media.find((m) => m.id === e.target.value));
 $("playBtn").onclick = togglePlay;

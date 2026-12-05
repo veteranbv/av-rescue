@@ -129,9 +129,6 @@ class Media:
         }
 
 
-# --- media discovery --------------------------------------------------------
-
-
 def probe(path: Path) -> tuple[bool, float, int | None] | None:
     """(has picture, duration, audio sample rate) or None if not usable media."""
     result = subprocess.run(
@@ -200,9 +197,6 @@ def discover(inputs: list[Path]) -> list[Media]:
         )
         media.append(Media(f"m{len(media)}", path, name, *info))
     return media
-
-
-# --- analysis ---------------------------------------------------------------
 
 
 def envelope(path: Path) -> np.ndarray:
@@ -351,9 +345,6 @@ def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
         "confident": confidence >= CONFIDENT_PSR,
         "driftPpm": round(drift * 1e6, 1),
     }
-
-
-# --- sync points and export --------------------------------------------------
 
 
 def parse_anchors(raw: object) -> list[dict]:
@@ -541,9 +532,6 @@ class ExportJob:
             )
 
 
-# --- saved sync points --------------------------------------------------------
-
-
 def state_file(video: Media) -> Path:
     return video.path.with_name(video.path.name + STATE_SUFFIX)
 
@@ -600,9 +588,6 @@ def _write_state(video: Media, audio: Media, anchors: list[dict]) -> None:
         tmp.replace(path)
     except OSError as e:
         raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot save sync: {e}")
-
-
-# --- HTTP ---------------------------------------------------------------------
 
 
 def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
@@ -662,8 +647,6 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     app: App
     server_version = "av-sync"
-
-    # Routing --------------------------------------------------------------
 
     def do_GET(self) -> None:
         self._handle(self._get)
@@ -744,8 +727,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise ApiError(HTTPStatus.NOT_FOUND, "not found")
 
-    # Guards ---------------------------------------------------------------
-
     def _check_origin(self) -> None:
         # Refuse requests that reach this port through another site: a
         # rebinding DNS name (wrong Host) or a cross-site form (wrong Origin).
@@ -771,8 +752,6 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             raise ApiError(HTTPStatus.BAD_REQUEST, "body must be a JSON object")
         return body
-
-    # Responses ------------------------------------------------------------
 
     def _send(self, status: HTTPStatus, data: bytes, ctype: str) -> None:
         self.send_response(status)

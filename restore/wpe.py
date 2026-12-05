@@ -81,8 +81,6 @@ def dereverb(
         if i == 0:
             out[start:end] = z
         else:
-            # Every block after the first is longer than the overlap: the block
-            # before it ended short of the input, so this one spans > overlap.
             head = slice(start, start + overlap)
             out[head] = out[head] * (1 - fade_in) + z[:overlap] * fade_in
             out[start + overlap : end] = z[overlap:]

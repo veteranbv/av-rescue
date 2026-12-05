@@ -21,15 +21,12 @@ def envelope_db(x: np.ndarray, sync) -> np.ndarray:
 def camera_track(
     source: np.ndarray, rate: float, offset: float, seconds: float, seed: int
 ) -> np.ndarray:
-    """What a second device hears: source at audio time rate*t + offset, plus noise."""
+    """What a second device hears of the source, plus noise."""
     t = np.arange(round(seconds * ANALYSIS_RATE)) / ANALYSIS_RATE
     src_t = np.arange(len(source)) / ANALYSIS_RATE
     heard = np.interp(rate * t + offset, src_t, source, left=0, right=0)
     noise = np.random.default_rng(seed).standard_normal(len(t)) * 0.003
     return 0.4 * heard + noise
-
-
-# --- auto-sync -------------------------------------------------------------------
 
 
 def test_estimate_recovers_offset(sync):
@@ -57,9 +54,6 @@ def test_estimate_rejects_silence(sync):
     silent = np.full(10_000, -120, np.float32)
     with pytest.raises(sync.ApiError):
         sync.estimate(silent, silent)
-
-
-# --- sync model ----------------------------------------------------------------------
 
 
 def test_linear_map_single_point(sync):
@@ -96,9 +90,6 @@ def test_parse_anchors_sorts(sync):
         [{"video": 90, "audio": 100}, {"video": 10, "audio": 20}]
     )
     assert [p["video"] for p in anchors] == [10, 90]
-
-
-# --- export ------------------------------------------------------------------------------
 
 
 def media(sync, path: str, is_video: bool, duration: float, rate: int | None):
@@ -219,9 +210,6 @@ def test_envelope_keeps_late_audio_in_place(sync, ffmpeg, tmp_path):
     assert onset == pytest.approx(1.5, abs=0.05)
 
 
-# --- saved state -----------------------------------------------------------------------
-
-
 def test_state_round_trip(sync, tmp_path):
     video = media(sync, str(tmp_path / "talk.mp4"), True, 60, None)
     audio = media(sync, str(tmp_path / "rec.wav"), False, 60, 16_000)
@@ -243,9 +231,6 @@ def test_invalid_saved_points_are_ignored(sync, tmp_path):
     state.write_text("[]")
     with pytest.raises(sync.ApiError):
         sync.load_state(video)
-
-
-# --- HTTP ----------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
