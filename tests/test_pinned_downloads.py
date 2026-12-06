@@ -98,7 +98,10 @@ def test_repository_downloads_pin_a_commit():
     findings = []
     for path in ROOT.rglob("*.py"):
         rel_parts = path.relative_to(ROOT).parts
-        if any(part.startswith(".") or part in {"__pycache__", "venv"} for part in rel_parts):
+        if any(
+            part.startswith(".") or part in {"__pycache__", "venv"}
+            for part in rel_parts
+        ):
             continue
         findings.extend(
             unpinned_downloads(path.read_text(), str(path.relative_to(ROOT)))
