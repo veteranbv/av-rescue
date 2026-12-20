@@ -106,7 +106,7 @@ The sync server listens on 127.0.0.1 only and refuses requests whose Host or Ori
 ## Development
 
 ```bash
-uv run --no-project --with pytest --with numpy pytest
+uv run --no-project --with pytest --with numpy --with hypothesis pytest
 uvx ruff check . && uvx ruff format --check .
 ```
 

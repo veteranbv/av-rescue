@@ -199,3 +199,127 @@ def test_sync_sigterm_drops_partial_export(tmp_path, ffmpeg):
             child = int(pid_file.read_text().strip() or "0")
             if child and _alive(child):
                 os.kill(child, signal.SIGKILL)
+
+
+def _fake_restore_bin(
+    tmp_path: Path, real_ffmpeg: str, master_action: str, pid_file: Path | None = None
+) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    # Pass-through deep-filter that copies staged input into -o dir.
+    df = bin_dir / "deep-filter"
+    df.write_text(
+        "#!/bin/sh\n"
+        'out_dir=""\n'
+        'src=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "-o" ]; then out_dir="$2"; shift 2; continue; fi\n'
+        '  src="$1"; shift\n'
+        "done\n"
+        'mkdir -p "$out_dir"\n'
+        'cp "$src" "$out_dir/$(basename "$src")"\n'
+    )
+    df.chmod(0o755)
+    pid_line = f'      echo $$ > "{pid_file}"\n' if pid_file else ""
+    wrapper = bin_dir / "ffmpeg"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        "    *.partial-*)\n"
+        f"{pid_line}"
+        '      printf partial > "$arg"\n'
+        f"      {master_action}\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec "{real_ffmpeg}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return bin_dir
+
+
+def test_restore_sigterm_during_master_preserves_existing_dst_and_cleans_partial(
+    tmp_path, ffmpeg
+):
+    """SIGTERM during mastering leaves existing dst intact and removes partials."""
+    real_ffmpeg = shutil.which("ffmpeg")
+    assert real_ffmpeg is not None
+    src = write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
+    dst = tmp_path / "out.wav"
+    dst.write_bytes(b"existing-good-master")
+    pid_file = tmp_path / "master.pid"
+    bin_dir = _fake_restore_bin(tmp_path, real_ffmpeg, "exec sleep 60", pid_file)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["TMPDIR"] = str(scratch)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "restore" / "restore.py"),
+            str(src),
+            "-o",
+            str(dst),
+            "--no-level",
+        ],
+        env=env,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+
+        def master_running() -> bool:
+            return pid_file.exists() and bool(pid_file.read_text().strip())
+
+        _wait(master_running, 15, "restore never reached staged mastering ffmpeg")
+        assert list(tmp_path.glob(".out.partial-*")) != []
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        assert dst.read_bytes() == b"existing-good-master"
+        assert list(tmp_path.glob(".out.partial-*")) == []
+        assert list(scratch.glob("av-rescue-*")) == []
+        assert not _alive(int(pid_file.read_text().strip()))
+    finally:
+        _stop(proc)
+        if pid_file.exists():
+            child = int(pid_file.read_text().strip() or "0")
+            if child and _alive(child):
+                os.kill(child, signal.SIGKILL)
+
+
+def test_restore_master_failure_preserves_existing_dst_and_cleans_partial(
+    tmp_path, ffmpeg
+):
+    """An ffmpeg error during mastering leaves existing dst intact and no partial."""
+    real_ffmpeg = shutil.which("ffmpeg")
+    assert real_ffmpeg is not None
+    src = write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
+    dst = tmp_path / "out.wav"
+    dst.write_bytes(b"existing-good-master")
+    bin_dir = _fake_restore_bin(tmp_path, real_ffmpeg, "exit 1")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["TMPDIR"] = str(scratch)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "restore" / "restore.py"),
+            str(src),
+            "-o",
+            str(dst),
+            "--no-level",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert dst.read_bytes() == b"existing-good-master"
+    assert list(tmp_path.glob(".out.partial-*")) == []
+    assert list(scratch.glob("av-rescue-*")) == []
