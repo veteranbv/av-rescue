@@ -133,6 +133,55 @@ class Media:
 # --- media discovery --------------------------------------------------------
 
 
+def parse_probe(stdout: str) -> tuple[bool, float, int | None] | None:
+    """Parse ffprobe JSON into (has picture, duration, audio sample rate)."""
+    try:
+        info = json.loads(stdout)
+    except ValueError:
+        return None
+    if not isinstance(info, dict):
+        return None
+    raw_streams = info.get("streams")
+    if not isinstance(raw_streams, list):
+        raw_streams = []
+    streams = [s for s in raw_streams if isinstance(s, dict)]
+    is_video = any(
+        s.get("codec_type") == "video"
+        and not (
+            isinstance(s.get("disposition"), dict)
+            and s["disposition"].get("attached_pic")
+        )
+        for s in streams
+    )
+    sample_rate: int | None = None
+    for s in streams:
+        if s.get("codec_type") != "audio":
+            continue
+        raw_rate = s.get("sample_rate")
+        if isinstance(raw_rate, bool):
+            continue
+        if isinstance(raw_rate, int):
+            parsed = raw_rate
+        elif isinstance(raw_rate, str) and _is_ascii_digits(raw_rate.strip()):
+            parsed = int(raw_rate.strip())
+        else:
+            continue
+        if parsed > 0:
+            sample_rate = parsed
+            break
+    fmt = info.get("format")
+    raw_duration = fmt.get("duration") if isinstance(fmt, dict) else None
+    if isinstance(raw_duration, bool) or raw_duration is None or raw_duration == "":
+        return None
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError):  # "N/A" for some live-style containers
+        return None
+    if not math.isfinite(duration) or duration < 1 or not (is_video or sample_rate):
+        return None
+    return is_video, duration, sample_rate
+
+
 def probe(path: Path) -> tuple[bool, float, int | None] | None:
     """(has picture, duration, audio sample rate) or None if not usable media."""
     result = subprocess.run(
@@ -152,21 +201,7 @@ def probe(path: Path) -> tuple[bool, float, int | None] | None:
     )
     if result.returncode:
         return None
-    info = json.loads(result.stdout)
-    streams = info.get("streams", [])
-    is_video = any(
-        s.get("codec_type") == "video"
-        and not s.get("disposition", {}).get("attached_pic")
-        for s in streams
-    )
-    audio = [s for s in streams if s.get("codec_type") == "audio"]
-    try:
-        duration = float(info.get("format", {}).get("duration") or 0)
-    except ValueError:  # "N/A" for some live-style containers
-        return None
-    if duration < 1 or not (is_video or audio):
-        return None
-    return is_video, duration, int(audio[0]["sample_rate"]) if audio else None
+    return parse_probe(result.stdout)
 
 
 def discover(inputs: list[Path]) -> list[Media]:
@@ -362,9 +397,18 @@ def parse_anchors(raw: object) -> list[dict]:
         raise ApiError(HTTPStatus.BAD_REQUEST, "expected one or two sync points")
     anchors = []
     for point in raw:
+        if not isinstance(point, dict):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "sync points need video and audio times"
+            )
+        raw_video, raw_audio = point.get("video"), point.get("audio")
+        if isinstance(raw_video, bool) or isinstance(raw_audio, bool):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "sync points need video and audio times"
+            )
         try:
-            video, audio = float(point["video"]), float(point["audio"])
-        except (KeyError, TypeError, ValueError):
+            video, audio = float(raw_video), float(raw_audio)
+        except (TypeError, ValueError):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "sync points need video and audio times"
             )
@@ -380,18 +424,24 @@ def linear_map(anchors: list[dict]) -> tuple[float, float]:
     """(rate, offset) with audio_time = rate * video_time + offset."""
     first = anchors[0]
     if len(anchors) == 1:
-        return 1.0, first["audio"] - first["video"]
-    last = anchors[-1]
-    gap = last["video"] - first["video"]
-    if gap < MIN_ANCHOR_GAP_S:
-        raise ApiError(HTTPStatus.BAD_REQUEST, "sync points must be at least 1 s apart")
-    rate = (last["audio"] - first["audio"]) / gap
-    if abs(rate - 1) > MAX_RATE_ERROR:
-        raise ApiError(
-            HTTPStatus.BAD_REQUEST,
-            "those sync points imply a speed change over 10%; one is misplaced",
-        )
-    return rate, first["audio"] - rate * first["video"]
+        rate, offset = 1.0, first["audio"] - first["video"]
+    else:
+        last = anchors[-1]
+        gap = last["video"] - first["video"]
+        if not math.isfinite(gap) or gap < MIN_ANCHOR_GAP_S:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "sync points must be at least 1 s apart"
+            )
+        rate = (last["audio"] - first["audio"]) / gap
+        if not math.isfinite(rate) or abs(rate - 1) > MAX_RATE_ERROR:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "those sync points imply a speed change over 10%; one is misplaced",
+            )
+        offset = first["audio"] - rate * first["video"]
+    if not (math.isfinite(rate) and math.isfinite(offset)):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "sync point times are out of range")
+    return rate, offset
 
 
 def export_path(video: Media) -> Path:
@@ -403,11 +453,18 @@ def export_path(video: Media) -> Path:
 def export_command(
     video: Media, audio: Media, anchors: list[dict], out: Path
 ) -> list[str]:
+    if audio.sample_rate is None or audio.sample_rate <= 0:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "audio track has no valid sample rate")
+    if not math.isfinite(video.duration) or video.duration <= 0:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "video duration is out of range")
     rate, offset = linear_map(anchors)
     chain = [FROM_ZERO]
     if offset > 0:
+        trim_samples = offset * audio.sample_rate
+        if not math.isfinite(trim_samples):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "sync point times are out of range")
         chain += [
-            f"atrim=start_sample={round(offset * audio.sample_rate)}",
+            f"atrim=start_sample={round(trim_samples)}",
             "asetpts=PTS-STARTPTS",
         ]
     if rate != 1:
@@ -417,12 +474,14 @@ def export_command(
         ]
     chain.append(f"aresample={EXPORT_AUDIO_RATE}")
     if offset < 0:
-        chain.append(
-            f"adelay=delays={round(-offset / rate * EXPORT_AUDIO_RATE)}S:all=1"
-        )
+        delay_samples = -offset / rate * EXPORT_AUDIO_RATE
+        if not math.isfinite(delay_samples):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "sync point times are out of range")
+        chain.append(f"adelay=delays={round(delay_samples)}S:all=1")
     chain.append("apad")
 
-    if out.suffix == ".webm":
+    suffix = out.suffix.lower()
+    if suffix == ".webm":
         codec = ["-c:a", "libopus", "-b:a", "128k"]
     else:
         codec = ["-c:a", "aac", "-b:a", "192k"]
@@ -447,7 +506,7 @@ def export_command(
         "-t",
         f"{video.duration:.6f}",
     ]
-    if out.suffix in {".mp4", ".m4v", ".mov"}:
+    if suffix in {".mp4", ".m4v", ".mov"}:
         cmd += ["-movflags", "+faststart"]
     return cmd + [str(out)]
 
@@ -460,42 +519,67 @@ class ExportJob:
         self._status: dict = {"state": "idle"}
         self._proc: subprocess.Popen | None = None
         self._partial: Path | None = None
+        self._thread: threading.Thread | None = None
+        self._cancelled = False
 
     def cancel(self) -> None:
-        """Stop a running export and remove its partial file."""
+        """Stop any running or starting export and remove its partial file."""
         with self._lock:
-            proc, partial = self._proc, self._partial
-        if proc and proc.poll() is None:
+            self._cancelled = True
+            proc, partial, thread = self._proc, self._partial, self._thread
+        if proc is not None and proc.poll() is None:
             proc.terminate()
-            proc.wait()
-            partial.unlink(missing_ok=True)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
+        with self._lock:
+            remaining = self._partial or partial
+            self._proc = None
+            self._partial = None
+            self._thread = None
+            if self._status["state"] == "running":
+                self._status = {"state": "error", "error": "export cancelled"}
+        if remaining is not None:
+            remaining.unlink(missing_ok=True)
 
     def status(self) -> dict:
         with self._lock:
             return dict(self._status)
 
     def start(self, cmd: list[str], out: Path, duration: float) -> None:
+        partial = out.with_name(f".{out.stem}.partial{out.suffix}")
         with self._lock:
+            if self._cancelled:
+                raise ApiError(
+                    HTTPStatus.SERVICE_UNAVAILABLE, "server is shutting down"
+                )
             if self._status["state"] == "running":
                 raise ApiError(HTTPStatus.CONFLICT, "an export is already running")
+            self._proc = None
+            self._partial = partial
             self._status = {
                 "state": "running",
                 "progress": 0.0,
                 "output": str(out),
                 "command": shlex.join(cmd),
             }
-        threading.Thread(
-            target=self._run, args=(cmd, out, duration), daemon=True
-        ).start()
+            thread = threading.Thread(
+                target=self._run, args=(cmd, partial, out, duration), daemon=True
+            )
+            self._thread = thread
+            thread.start()
 
     def _update(self, **changes) -> None:
         with self._lock:
             self._status.update(changes)
 
-    def _run(self, cmd: list[str], out: Path, duration: float) -> None:
+    def _run(self, cmd: list[str], partial: Path, out: Path, duration: float) -> None:
         # Write beside the target and rename on success, so a failed export
         # never leaves a truncated file where a good one used to be.
-        partial = out.with_name(f".{out.stem}.partial{out.suffix}")
         try:
             self._ffmpeg(
                 [
@@ -513,29 +597,48 @@ class ExportJob:
             )
         except Exception as e:  # noqa: BLE001  thread boundary: report anything, or the page waits forever
             partial.unlink(missing_ok=True)
-            self._update(state="error", error=str(e))
+            with self._lock:
+                self._proc = None
+                self._partial = None
+                self._status.update(state="error", error=str(e))
 
     def _ffmpeg(
         self, argv: list[str], partial: Path, out: Path, duration: float
     ) -> None:
         with tempfile.TemporaryFile() as errors:
-            proc = subprocess.Popen(
-                argv, stdout=subprocess.PIPE, stderr=errors, text=True
-            )
             with self._lock:
-                self._proc, self._partial = proc, partial
+                if self._cancelled:
+                    self._partial = None
+                    self._status.update(state="error", error="export cancelled")
+                    return
+                proc = subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=errors, text=True
+                )
+                self._proc = proc
+            assert proc.stdout is not None
             for line in proc.stdout:
                 key, _, value = line.strip().partition("=")
                 if key == "out_time_us" and value.isdigit():
                     self._update(progress=min(1.0, int(value) / 1e6 / duration))
             proc.wait()
-            if proc.returncode == 0:
-                partial.replace(out)
-                self._update(state="done", progress=1.0)
-                return
+            with self._lock:
+                if self._cancelled:
+                    partial.unlink(missing_ok=True)
+                    self._proc = None
+                    self._partial = None
+                    self._status.update(state="error", error="export cancelled")
+                    return
+                if proc.returncode == 0:
+                    partial.replace(out)
+                    self._proc = None
+                    self._partial = None
+                    self._status.update(state="done", progress=1.0)
+                    return
+                partial.unlink(missing_ok=True)
+                self._proc = None
+                self._partial = None
             errors.seek(0)
             tail = errors.read().decode(errors="replace").strip().splitlines()[-12:]
-            partial.unlink(missing_ok=True)
             self._update(
                 state="error",
                 error="\n".join(tail) or f"ffmpeg exited {proc.returncode}",
@@ -600,22 +703,45 @@ def _write_state(video: Media, audio: Media, anchors: list[dict]) -> None:
         tmp.write_text(json.dumps(state, indent=2) + "\n")
         tmp.replace(path)
     except OSError as e:
+        tmp.unlink(missing_ok=True)
         raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot save sync: {e}")
 
 
 # --- HTTP ---------------------------------------------------------------------
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def is_allowed_origin(host: str | None, origin: str | None, port: int) -> bool:
+    """Allow requests only for this loopback port from its own HTTP origin."""
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if host not in allowed_hosts:
+        return False
+    if origin is None:
+        return True
+    return origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+
+
 def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
     """Byte range from a Range header, None to send the whole file.
 
-    Raises ValueError when the range cannot be satisfied (HTTP 416). Multiple
-    ranges and malformed headers are ignored, which RFC 9110 allows.
+    Raises ValueError when the range cannot be satisfied (HTTP 416) or size < 0.
+    Multiple ranges and malformed headers are ignored, which RFC 9110 allows.
     """
+    if size < 0:
+        raise ValueError("negative size")
     if not header or not header.startswith("bytes=") or "," in header:
         return None
     first, sep, last = header[6:].strip().partition("-")
-    if not sep or not (first.isdigit() or last.isdigit()):
+    if not sep:
+        return None
+    if first and not _is_ascii_digits(first):
+        return None
+    if last and not _is_ascii_digits(last):
+        return None
+    if not first and not last:
         return None
     if not first:  # suffix range: the final N bytes
         length = int(last)
@@ -623,10 +749,16 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
             raise ValueError("empty suffix range")
         return max(0, size - length), size - 1
     start = int(first)
-    end = min(int(last), size - 1) if last.isdigit() else size - 1
+    if last:
+        raw_end = int(last)
+        if start > raw_end:
+            return None
+        if start >= size:
+            raise ValueError("range starts past the end")
+        return start, min(raw_end, size - 1)
     if start >= size:
         raise ValueError("range starts past the end")
-    return None if start > end else (start, end)
+    return start, size - 1
 
 
 class App:
@@ -751,10 +883,8 @@ class Handler(BaseHTTPRequestHandler):
         # Refuse requests that reach this port through another site: a
         # rebinding DNS name (wrong Host) or a cross-site form (wrong Origin).
         port = self.server.server_address[1]
-        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
-        origin = self.headers.get("Origin")
-        if self.headers.get("Host") not in allowed or (
-            origin is not None and urlsplit(origin).netloc not in allowed
+        if not is_allowed_origin(
+            self.headers.get("Host"), self.headers.get("Origin"), port
         ):
             raise ApiError(HTTPStatus.FORBIDDEN, "forbidden")
 
@@ -862,6 +992,12 @@ def main() -> None:
     serve(App(media), args.port, not args.no_browser)
 
 
+def _handle_sigterm(signum: int, _frame: object) -> None:
+    # Ignore repeat SIGTERM while finally blocks stop ffmpeg and remove partials.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     main()

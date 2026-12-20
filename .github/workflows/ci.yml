@@ -4,8 +4,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 # Cancel superseded pull request validation runs.
 concurrency:
@@ -16,10 +15,13 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
+    permissions:
+      contents: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       workflows: ${{ steps.classify.outputs.workflows }}
       code: ${{ steps.classify.outputs.code }}
+      formal_models: ${{ steps.classify.outputs.formal_models }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +41,7 @@ jobs:
               echo "docs_only=false"
               echo "workflows=true"
               echo "code=true"
+              echo "formal_models=true"
             } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -49,15 +52,32 @@ jobs:
               echo "docs_only=false"
               echo "workflows=true"
               echo "code=true"
+              echo "formal_models=true"
             } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
           workflows=false
           code=false
+          formal_models=false
           while IFS= read -r path; do
             [ -z "${path}" ] && continue
             case "${path}" in
+              formal/tla/*)
+                code=true
+                formal_models=true
+                ;;
+              sync/sync.py|restore/restore.py)
+                code=true
+                formal_models=true
+                ;;
+              .github/workflows/ci.yml)
+                workflows=true
+                formal_models=true
+                ;;
+              .agents/skills/verify-av-rescue-formal/*)
+                formal_models=true
+                ;;
               tests/*)
                 code=true
                 ;;
@@ -77,7 +97,7 @@ jobs:
           done <<< "${changed}"
 
           docs_only=false
-          if [ "${workflows}" = "false" ] && [ "${code}" = "false" ]; then
+          if [ "${workflows}" = "false" ] && [ "${code}" = "false" ] && [ "${formal_models}" = "false" ]; then
             docs_only=true
           fi
 
@@ -85,14 +105,17 @@ jobs:
             echo "docs_only=${docs_only}"
             echo "workflows=${workflows}"
             echo "code=${code}"
+            echo "formal_models=${formal_models}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Classified paths: docs_only=${docs_only} workflows=${workflows} code=${code}"
+          echo "Classified paths: docs_only=${docs_only} workflows=${workflows} code=${code} formal_models=${formal_models}"
 
   quality:
     needs: [changes]
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Require path classification to succeed
         if: needs.changes.result != 'success'
@@ -159,5 +182,76 @@ jobs:
 
       - name: Run tests
         if: needs.changes.outputs.code == 'true'
+        env:
+          HYPOTHESIS_PROFILE: ci
         # Synthetic signals only; no recordings or model downloads.
-        run: python -m pytest -q
+        run: |
+          set -euo pipefail
+          collected="$(python -m pytest --collect-only -q tests/test_properties.py | grep -c '^tests/test_properties\.py::test_prop_' || true)"
+          if [ "${collected}" -le 0 ]; then
+            echo "::error::Expected >0 Hypothesis property tests in tests/test_properties.py, collected ${collected}"
+            exit 1
+          fi
+          echo "Collected ${collected} Hypothesis property tests (profile=${HYPOTHESIS_PROFILE})"
+          python -m pytest -q
+
+  tla:
+    needs: [changes]
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.formal_models == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require path classification to succeed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::changes job did not succeed (${CHANGES_RESULT})"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check TLA+ spec drift
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            python3 formal/tla/check_spec_drift.py --repo . --strict --pr-base "${PR_BASE_SHA}" --format text
+          else
+            python3 formal/tla/check_spec_drift.py --repo . --strict --format text
+          fi
+
+      - name: Set up Java for TLA+ model checking
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Run TLC formal model checking
+        env:
+          # Immutable upstream stable release (never pin rolling v1.8.0 or nightly).
+          TLA2TOOLS_VERSION: '1.7.4'
+          TLA2TOOLS_SHA256: '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
+        run: |
+          set -euo pipefail
+          tla_dir="${RUNNER_TEMP}/tlaplus"
+          mkdir -p "${tla_dir}"
+          jar="${tla_dir}/tla2tools.jar"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 10 --max-time 120 \
+            "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar" \
+            --output "${jar}"
+          printf '%s  %s\n' "${TLA2TOOLS_SHA256}" "${jar}" | sha256sum --check --strict
+          python3 formal/tla/run_tlc.py \
+            --jar "${jar}" \
+            --expected-sha256 "${TLA2TOOLS_SHA256}" \
+            --workers 1 \
+            --coverage 1 \
+            --fail-on-dead-actions

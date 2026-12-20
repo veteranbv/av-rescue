@@ -334,3 +334,154 @@ def test_bad_content_length_is_400(server):
     conn.putheader("Content-Length", "lots")
     conn.endheaders()
     assert conn.getresponse().status == 400
+
+
+# --- ExportJob and state-file lifecycle regressions --------------------------
+
+
+def test_export_job_cancel_before_spawn_never_launches_ffmpeg(
+    sync, tmp_path, monkeypatch
+):
+    """Cancel winning the lock before Popen must prevent spawning ffmpeg."""
+    out = tmp_path / "clip.synced.mp4"
+    spawned = []
+    job = sync.ExportJob()
+    job._cancelled = True
+
+    def fake_popen(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("Popen must not be called after cancel")
+
+    monkeypatch.setattr(sync.subprocess, "Popen", fake_popen)
+    partial = out.with_name(f".{out.stem}.partial{out.suffix}")
+    job._partial = partial
+    job._status = {"state": "running"}
+    job._ffmpeg(["ffmpeg", str(partial)], partial, out, 10.0)
+    assert spawned == []
+    assert job.status()["state"] == "error"
+    assert not partial.exists()
+    assert not out.exists()
+
+
+def test_export_job_rejects_start_after_cancel(sync, tmp_path):
+    job = sync.ExportJob()
+    job.cancel()
+    with pytest.raises(sync.ApiError) as exc_info:
+        job.start(["ffmpeg", str(tmp_path / "out.mp4")], tmp_path / "out.mp4", 10.0)
+    assert exc_info.value.status == sync.HTTPStatus.SERVICE_UNAVAILABLE
+
+
+def test_export_job_cancel_after_nonzero_exit_removes_partial(
+    sync, tmp_path, monkeypatch
+):
+    """Cancel arriving after ffmpeg exits non-zero must still remove the partial."""
+    out = tmp_path / "clip.synced.mp4"
+    partial = out.with_name(f".{out.stem}.partial{out.suffix}")
+    entered_wait = threading.Event()
+    release_wait = threading.Event()
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = iter([])
+            self.returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            entered_wait.set()
+            release_wait.wait(timeout=5)
+            return self.returncode
+
+    def fake_popen(*args, **kwargs):
+        partial.write_bytes(b"partial-bytes")
+        return FakeProc()
+
+    monkeypatch.setattr(sync.subprocess, "Popen", fake_popen)
+    job = sync.ExportJob()
+    job.start(["ffmpeg", str(out)], out, 10.0)
+    assert entered_wait.wait(timeout=5)
+    # Release wait slightly after cancel enters so cancel joins and cleans up.
+    timer = threading.Timer(0.05, release_wait.set)
+    timer.start()
+    try:
+        job.cancel()
+    finally:
+        timer.cancel()
+    assert not partial.exists()
+    assert not out.exists()
+    assert job.status()["state"] == "error"
+
+
+def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch):
+    """If cancel wins before the commit lock, existing out must not be replaced."""
+    out = tmp_path / "clip.synced.mp4"
+    out.write_bytes(b"previous-good-export")
+    partial = out.with_name(f".{out.stem}.partial{out.suffix}")
+    ready_to_commit = threading.Event()
+    release_commit = threading.Event()
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = iter([])
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            ready_to_commit.set()
+            release_commit.wait(timeout=5)
+            return 0
+
+    def fake_popen(*args, **kwargs):
+        partial.write_bytes(b"new-bytes")
+        return FakeProc()
+
+    monkeypatch.setattr(sync.subprocess, "Popen", fake_popen)
+    job = sync.ExportJob()
+    job.start(["ffmpeg", str(out)], out, 10.0)
+    assert ready_to_commit.wait(timeout=5)
+    timer = threading.Timer(0.05, release_commit.set)
+    timer.start()
+    try:
+        job.cancel()
+    finally:
+        timer.cancel()
+    assert out.read_bytes() == b"previous-good-export"
+    assert not partial.exists()
+    assert job.status()["state"] == "error"
+
+
+def test_write_state_cleans_temp_file_on_replace_error(sync, tmp_path, monkeypatch):
+    video = media(sync, str(tmp_path / "talk.mp4"), True, 60, None)
+    audio = media(sync, str(tmp_path / "rec.wav"), False, 60, 16_000)
+    tmp_file = tmp_path / ".talk.mp4.av-sync.json.tmp"
+    orig_replace = Path.replace
+
+    def fail_replace(self, target):
+        if self == tmp_file:
+            raise OSError("simulated replace failure")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(sync.ApiError):
+        sync.save_state(video, audio, [{"video": 1.0, "audio": 2.0}])
+    assert not tmp_file.exists()
+
+
+def test_sync_sigterm_handler_disarms_repeat_sigterm(sync, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        sync.signal, "signal", lambda sig, handler: calls.append((sig, handler))
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        sync._handle_sigterm(sync.signal.SIGTERM, None)
+    assert exc_info.value.code == 128 + sync.signal.SIGTERM
+    assert calls == [(sync.signal.SIGTERM, sync.signal.SIG_IGN)]

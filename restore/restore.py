@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import signal
 import subprocess
@@ -103,8 +104,25 @@ def probe(path: Path, entries: str) -> dict:
 
 def parse_loudnorm(stderr: str) -> tuple[float, float]:
     """Return (integrated LUFS, true peak dBTP) from loudnorm's JSON report."""
-    report = json.loads(stderr[stderr.rindex("{") : stderr.rindex("}") + 1])
-    return float(report["input_i"]), float(report["input_tp"])
+    decoder = json.JSONDecoder()
+    pos = len(stderr)
+    while True:
+        start = stderr.rfind("{", 0, pos)
+        if start == -1:
+            raise ValueError("no loudnorm JSON report in ffmpeg stderr")
+        try:
+            obj, _ = decoder.raw_decode(stderr, start)
+        except ValueError:
+            pos = start
+            continue
+        if isinstance(obj, dict) and "input_i" in obj and "input_tp" in obj:
+            raw_i, raw_tp = obj["input_i"], obj["input_tp"]
+            if not (isinstance(raw_i, bool) or isinstance(raw_tp, bool)):
+                try:
+                    return float(raw_i), float(raw_tp)
+                except (TypeError, ValueError):
+                    pass
+        pos = start
 
 
 def measure(path: Path) -> tuple[float, float]:
@@ -131,6 +149,12 @@ def measure(path: Path) -> tuple[float, float]:
 
 def master_filter(gain_db: float, rate: int, samples: int) -> str:
     """Fixed gain, oversampled peak limiter, then pad/trim to exact length."""
+    if isinstance(gain_db, bool) or not math.isfinite(gain_db):
+        raise ValueError("gain_db must be finite")
+    if isinstance(rate, bool) or rate <= 0:
+        raise ValueError("rate must be positive")
+    if isinstance(samples, bool) or samples <= 0:
+        raise ValueError("samples must be positive")
     limit = 10 ** (PEAK_CEILING_DB / 20)
     return ",".join(
         [
@@ -213,12 +237,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if not math.isfinite(args.loudness):
+        fail("loudness target must be finite")
     src = args.input.resolve()
     dst = (args.output or src.with_name(f"{src.stem}.restored.wav")).resolve()
     if not src.is_file():
         fail(f"{src} not found")
-    if dst == src:
+    if dst == src or (dst.exists() and src.samefile(dst)):
         fail("output would overwrite the input")
+    if not dst.parent.is_dir():
+        fail(f"output directory not found: {dst.parent}")
 
     needed = ["ffmpeg", "ffprobe"] + (["uv"] if args.wpe or args.sidon else [])
     missing = [tool for tool in needed if not shutil.which(tool)]
@@ -298,23 +326,41 @@ def main() -> None:
         loudness, _ = measure(stage)
         if not math.isfinite(loudness) or loudness < SILENCE_LUFS:
             fail("the recording is silent after cleanup; nothing to master")
-        # Limiting costs loudness, so a second pass adds back what the first
-        # fell short by, as loudnorm's two-pass mode does.
-        gain = args.loudness - loudness
-        for _ in range(2):
-            ffmpeg(
-                "-i",
-                stage,
-                "-af",
-                master_filter(gain, rate, samples),
-                "-c:a",
-                "pcm_s16le",
-                dst,
-            )
-            final_lufs, final_tp = measure(dst)
-            if args.loudness - final_lufs <= CORRECTION_THRESHOLD:
-                break
-            gain += args.loudness - final_lufs
+        # Write beside dst and rename only after all passes finish so a signal
+        # or ffmpeg failure never truncates dst or exposes an uncalibrated pass.
+        fd, raw_partial = tempfile.mkstemp(
+            dir=dst.parent,
+            prefix=f".{dst.stem}.partial-",
+            suffix=dst.suffix or ".wav",
+        )
+        os.close(fd)
+        partial = Path(raw_partial)
+        published = False
+        try:
+            # Limiting costs loudness, so a second pass adds back what the first
+            # fell short by, as loudnorm's two-pass mode does.
+            gain = args.loudness - loudness
+            for _ in range(2):
+                ffmpeg(
+                    "-i",
+                    stage,
+                    "-af",
+                    master_filter(gain, rate, samples),
+                    "-c:a",
+                    "pcm_s16le",
+                    partial,
+                )
+                final_lufs, final_tp = measure(partial)
+                if not math.isfinite(final_lufs):
+                    fail("mastered output is silent")
+                if args.loudness - final_lufs <= CORRECTION_THRESHOLD:
+                    break
+                gain += args.loudness - final_lufs
+            partial.replace(dst)
+            published = True
+        finally:
+            if not published:
+                partial.unlink(missing_ok=True)
 
     print(
         f"wrote {dst}\n  {samples / rate:.2f} s at {rate} Hz, "
@@ -332,8 +378,14 @@ def main() -> None:
         )
 
 
+def _handle_sigterm(signum: int, _frame: object) -> None:
+    # Ignore repeat SIGTERM while finally blocks remove intermediates and partials.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         main()
     except subprocess.CalledProcessError as e:

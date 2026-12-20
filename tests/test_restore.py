@@ -72,3 +72,23 @@ def test_master_stage_is_sample_exact(restore, ffmpeg, tmp_path):
     lufs, true_peak = restore.measure(out)
     assert true_peak <= restore.PEAK_CEILING_DB + 0.5
     assert lufs == pytest.approx(restore.measure(src)[0] + 12, abs=1.5)
+
+
+def test_restore_hardlink_output_rejected(restore, tmp_path, monkeypatch):
+    src = write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
+    hardlink = tmp_path / "same.wav"
+    hardlink.hardlink_to(src)
+    monkeypatch.setattr("sys.argv", ["restore.py", str(src), "-o", str(hardlink)])
+    with pytest.raises(SystemExit, match="overwrite the input"):
+        restore.main()
+
+
+def test_restore_sigterm_handler_disarms_repeat_sigterm(restore, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        restore.signal, "signal", lambda sig, handler: calls.append((sig, handler))
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        restore._handle_sigterm(restore.signal.SIGTERM, None)
+    assert exc_info.value.code == 128 + restore.signal.SIGTERM
+    assert calls == [(restore.signal.SIGTERM, restore.signal.SIG_IGN)]

@@ -12,8 +12,10 @@ signals only.
 Run before pushing:
 
 ```bash
-uv run --no-project --with pytest --with numpy pytest
+uv run --no-project --with pytest --with numpy --with hypothesis pytest
 uvx ruff check . && uvx ruff format --check .
+python3 formal/tla/check_spec_drift.py --repo . --strict --pr-base origin/main --format text
+python3 formal/tla/run_tlc.py --workers 1 --coverage 1 --fail-on-dead-actions
 ```
 
 ## Pull requests and review
@@ -67,5 +69,6 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
 
 | Mistake | Check |
 | --- | --- |
-| SIGTERM leaves intermediate audio or a partial export | `tests/test_termination.py` |
+| SIGTERM leaves intermediate audio or a partial export | `tests/test_termination.py`, `formal/tla/SyncExportLifecycle.tla`, `formal/tla/RestorePipelineLifecycle.tla` |
 | An unpinned Hub download can change model weights | `tests/test_pinned_downloads.py` |
+| Parser, range, probe, or origin regressions on edge inputs | `tests/test_properties.py` |
