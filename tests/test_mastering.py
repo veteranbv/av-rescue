@@ -27,7 +27,7 @@ def master(restore, tmp_path, monkeypatch):
             return (next(levels) if ".partial-" in path.name else cleaned_lufs), -3.0
 
         argv = ["restore.py", str(src), "-o", str(dst), "--no-level"]
-        info = {"sample_rate": "16000", "duration_ts": "16000"}
+        info = {"sample_rate": "16000", "channels": 1, "duration_ts": "16000"}
         monkeypatch.setattr("sys.argv", argv)
         monkeypatch.setattr(restore.shutil, "which", lambda tool: f"/bin/{tool}")
         monkeypatch.setattr(restore, "probe", lambda *_: info)

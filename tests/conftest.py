@@ -55,8 +55,9 @@ def speech_like(seconds: float, rate: int, seed: int) -> np.ndarray:
 
 
 def write_wav(path: Path, samples: np.ndarray, rate: int) -> Path:
+    """One row per sample. With several columns, each is a track without a name."""
     with wave.open(str(path), "wb") as w:
-        w.setnchannels(1)
+        w.setnchannels(samples.shape[1] if samples.ndim > 1 else 1)
         w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())

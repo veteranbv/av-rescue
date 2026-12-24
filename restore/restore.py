@@ -195,6 +195,35 @@ def uv_script(name: str, *args: str | Path) -> None:
         raise subprocess.CalledProcessError(code, cmd)
 
 
+def decode(src: Path, dst: Path) -> int:
+    """Write the sound of src as mono, and return the sample rate it gets."""
+    info = probe(src, "stream=sample_rate,channels,channel_layout")
+    rate = min(int(info["sample_rate"]), MAX_WORK_RATE)
+    chain = [FROM_ZERO]
+    count = info["channels"]
+    if count > 2 and "channel_layout" not in info:
+        # Tracks of a recorder. ffmpeg guesses that they are surround sound, and
+        # would drop one of them as the subwoofer.
+        tracks = "+".join(f"c{i}" for i in range(count))
+        chain = ["aformat=fltp", f"pan=mono|c0={tracks}", FROM_ZERO]
+    ffmpeg(
+        "-i",
+        src,
+        "-map",
+        "0:a:0",
+        "-af",
+        ",".join(chain),
+        "-ac",
+        "1",
+        "-ar",
+        rate,
+        "-c:a",
+        "pcm_f32le",
+        dst,
+    )
+    return rate
+
+
 def check_format(path: Path) -> None:
     """Write a moment of silence, to find out before the work if PCM fits there."""
     test = subprocess.run(
@@ -306,7 +335,6 @@ def main() -> None:
     if missing:
         fail("missing " + ", ".join(missing))
 
-    rate = min(int(probe(src, "stream=sample_rate")["sample_rate"]), MAX_WORK_RATE)
     plan = [
         ("decode", True),
         ("wpe", args.wpe),
@@ -326,21 +354,7 @@ def main() -> None:
         check_format(work / f"format-test{out_suffix}")
         stage = work / "0-input.wav"
         step("decode")
-        ffmpeg(
-            "-i",
-            src,
-            "-map",
-            "0:a:0",
-            "-af",
-            FROM_ZERO,
-            "-ac",
-            "1",
-            "-ar",
-            rate,
-            "-c:a",
-            "pcm_f32le",
-            stage,
-        )
+        rate = decode(src, stage)
         samples = int(probe(stage, "stream=duration_ts")["duration_ts"])
 
         if args.wpe:

@@ -302,11 +302,14 @@ def test_prop_linear_map_interpolation_and_order_invariance(
 @example(
     payload='{"format": {"duration": "12.0"}, "streams": [{"codec_type": "video", "disposition": {"attached_pic": 1}}]}'
 )
+@example(
+    payload='{"format": {"duration": "12.0"}, "streams": [{"codec_type": "audio", "sample_rate": "8000", "channels": "N/A"}]}'
+)
 def test_prop_parse_probe_contract(sync, payload: str) -> None:
     result = sync.parse_probe(payload)
     if result is None:
         return
-    is_video, duration, sample_rate, start, kind = result
+    is_video, duration, sample_rate, start, kind, tracks = result
     assert isinstance(is_video, bool)
     assert isinstance(duration, float) and duration >= 1.0
     # Only a file that stores no length has none.
@@ -320,6 +323,7 @@ def test_prop_parse_probe_contract(sync, payload: str) -> None:
         and sample_rate > 0
     )
     assert is_video or sample_rate is not None
+    assert tracks == 0 or tracks > 2
 
 
 # --- sync.export_path & sync.export_command ----------------------------------
