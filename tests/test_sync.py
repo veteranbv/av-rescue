@@ -2,6 +2,7 @@ import dataclasses
 import http.client
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -899,6 +900,24 @@ def test_stuck_export_is_stopped(sync, tmp_path, monkeypatch):
     assert list(tmp_path.glob(".clip.synced.partial*")) == []
     with pytest.raises(ProcessLookupError):
         os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+def test_stuck_export_is_stopped_when_its_file_cannot_be_read(
+    sync, tmp_path, monkeypatch
+):
+    """A disk that went away gives another error than a missing file."""
+    monkeypatch.setattr(sync, "EXPORT_STALL_SECONDS", 0.4)
+    (tmp_path / "file").write_text("")
+    ended, stuck = threading.Event(), threading.Event()
+    with subprocess.Popen(["sleep", "30"]) as proc:
+        try:
+            sync.ExportJob()._stop_if_stuck(
+                proc, tmp_path / "file" / "partial.mp4", ended, stuck
+            )
+            assert stuck.is_set()
+            assert proc.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            proc.kill()
 
 
 @pytest.mark.parametrize(

@@ -771,7 +771,7 @@ vid.addEventListener("error", () => {
 aud.addEventListener("error", () => setMsg($("syncMsg"), `This browser can't play ${S.audio?.name}. Try a WAV or M4A copy.`, "err"));
 
 window.addEventListener("keydown", (e) => {
-  if (e.target.closest("select, input, textarea") || e.metaKey || e.ctrlKey) return;
+  if (e.target.closest("select, input, textarea, summary") || e.metaKey || e.ctrlKey) return;
   const step = e.altKey ? 1 : e.shiftKey ? 0.1 : 0.01;
   const jump = e.shiftKey ? 30 : 5;
   const keys = {

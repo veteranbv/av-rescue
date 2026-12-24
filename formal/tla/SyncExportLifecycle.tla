@@ -154,7 +154,8 @@ FfmpegFinishOk == \* sync/sync.py:800-804
         >>
 
 \* Running ffmpeg exits non-zero (with or without partial bytes on disk).
-\* _stop_if_stuck() killing a stuck ffmpeg ends here too.
+\* _stop_if_stuck() killing a stuck ffmpeg ends here too, also when the partial
+\* file cannot be read.
 FfmpegFinishErr == \* sync/sync.py:800-804
     /\ procState = "running"
     /\ procState' = "exited_err"
