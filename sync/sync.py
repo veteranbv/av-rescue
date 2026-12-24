@@ -166,6 +166,7 @@ class Media:
     sample_rate: int | None  # None when the file has no audio stream
     start: float = 0.0  # the file's own time at its first picture or sound
     kind: tuple[str, str] = ("", "")  # container and audio codec, not from the name
+    tracks: int = 0  # of a recorder, if there are more than two, see mix_tracks
     played: Path | None = None  # copy for the page, see play_from_zero
     warning: str = ""
 
@@ -185,7 +186,7 @@ class Media:
 
 def parse_probe(
     stdout: str,
-) -> tuple[bool, float, int | None, float, tuple[str, str]] | None:
+) -> tuple[bool, float, int | None, float, tuple[str, str], int] | None:
     """Parse ffprobe JSON into what probe() returns."""
     try:
         info = json.loads(stdout)
@@ -207,6 +208,7 @@ def parse_probe(
     )
     sample_rate: int | None = None
     codec = None
+    tracks = 0
     for s in streams:
         if s.get("codec_type") != "audio":
             continue
@@ -222,6 +224,9 @@ def parse_probe(
         if parsed > 0:
             sample_rate = parsed
             codec = s.get("codec_name")
+            count = s.get("channels")
+            if isinstance(count, int) and count > 2 and "channel_layout" not in s:
+                tracks = count
             break
     fmt = info.get("format")
     if not isinstance(fmt, dict) or not (is_video or sample_rate):
@@ -243,13 +248,13 @@ def parse_probe(
     if not math.isfinite(start):
         start = 0.0
     kind = str(fmt.get("format_name")), str(codec)
-    return is_video, duration, sample_rate, start, kind
+    return is_video, duration, sample_rate, start, kind, tracks
 
 
 def probe(
     path: Path,
-) -> tuple[bool, float, int | None, float, tuple[str, str]] | None:
-    """(has picture, duration, audio sample rate, start, kind) or None if not usable."""
+) -> tuple[bool, float, int | None, float, tuple[str, str], int] | None:
+    """The fields of Media from is_video to tracks, or None if not usable."""
     result = subprocess.run(
         [
             "ffprobe",
@@ -259,7 +264,7 @@ def probe(
             "json",
             "-show_entries",
             "format=format_name,duration,start_time"
-            ":stream=codec_type,codec_name,sample_rate"
+            ":stream=codec_type,codec_name,sample_rate,channels,channel_layout"
             ":stream_disposition=attached_pic",
             str(path),
         ],
@@ -306,22 +311,39 @@ def discover(inputs: list[Path]) -> list[Media]:
     return media
 
 
+def mix_tracks(count: int) -> list[str]:
+    """Filters that mix the tracks of a recorder into one, each at its own level.
+
+    Such a file does not say which speaker a track is for. ffmpeg then guesses
+    surround sound, and drops one of the tracks from a mix as the subwoofer.
+    """
+    if not count:
+        return []
+    return [
+        "aformat=fltp",  # with whole numbers, a loud sum overflows before the limiter
+        "pan=mono|c0=" + "+".join(f"c{i}" for i in range(count)),
+        "alimiter=limit=0.9:level=false:latency=1",
+    ]
+
+
 def picture_times(path: Path) -> list[str]:
     """ffmpeg input options for copying the video stream of this file."""
     return ["-fflags", "+genpts"] if path.suffix.lower() in NO_PICTURE_TIMES else []
 
 
 def play_from_zero(item: Media, folder: Path) -> Media | None:
-    """Give the page a copy if it cannot play the file on the export's clock.
+    """Give the page a copy if it cannot play the file as the export has it.
 
-    The copy starts at 0, has a length and has an index. Only the page uses it.
+    The copy starts at 0, has a length and has an index. The tracks of a recorder
+    are mixed in it. Only the page uses it.
     The export and the analysis read the original.
     The result is None if that leaves the length unknown.
     """
     has_length = math.isfinite(item.duration)
     starts_late = abs(item.start) > MAX_START_S
     indexed = None if item.is_video else INDEXED.get(item.kind)
-    if has_length and not starts_late and not indexed:
+    mix = [] if item.is_video else mix_tracks(item.tracks)
+    if has_length and not starts_late and not indexed and not mix:
         return item
     if not has_length:
         reason = f"{item.name} does not say how long it is"
@@ -329,11 +351,17 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
     elif starts_late:
         reason = f"{item.name} starts at {item.start:.2f} s, not 0"
         result = "the page can show it that far off from the export"
-    else:
+    elif indexed:
         reason = f"{item.name} has no index"
         result = "after a jump the page can play it seconds off from the export"
+    else:
+        reason = f"{item.name} has {item.tracks} tracks"
+        result = "the page may not play all of them"
     print(f"{reason}: making a temporary copy for the page", flush=True)
     suffix = indexed or item.path.suffix.lower()
+    codec = ["-c", "copy"]
+    if mix:
+        suffix, codec = ".mp4", ["-af", ",".join(mix), "-c:a", "flac"]
     known = suffix in MEDIA_TYPES
     if not known:
         suffix = ".mp4" if item.is_video else ".m4a"
@@ -342,7 +370,7 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
     if item.sample_rate is not None:
         streams += ["-map", "0:a:0"]
     cmd = ["ffmpeg", *picture_times(item.path), "-i", str(item.path)]
-    cmd += [*streams, "-c", "copy", str(copy)]
+    cmd += [*streams, *codec, str(copy)]
 
     problem = ""
     try:
@@ -376,7 +404,7 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
     # no type for is converted instead, because copying is what may have failed.
     by_hand = ["ffmpeg", "-i", str(item.path), *streams]
     if known:
-        by_hand += ["-c", "copy"]
+        by_hand += codec
     by_hand.append(str(item.path.with_name(f"{item.path.stem}.from-zero{suffix}")))
     warning = f"{reason}, so {result}."
     print(
@@ -393,9 +421,10 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
 # --- analysis ---------------------------------------------------------------
 
 
-def envelope(path: Path) -> np.ndarray:
+def envelope(path: Path, tracks: int = 0) -> np.ndarray:
     """Speech-band loudness in dB, ENV_RATE frames per second."""
     hop = DECODE_RATE // ENV_RATE
+    chain = [*mix_tracks(tracks), FROM_ZERO, "highpass=f=150", "lowpass=f=3800"]
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -409,7 +438,7 @@ def envelope(path: Path) -> np.ndarray:
         "-ac",
         "1",
         "-af",
-        f"{FROM_ZERO},highpass=f=150,lowpass=f=3800",
+        ",".join(chain),
         "-ar",
         str(DECODE_RATE),
         "-f",
@@ -720,7 +749,7 @@ def export_command(
     if not math.isfinite(video.duration) or video.duration <= 0:
         raise ApiError(HTTPStatus.BAD_REQUEST, "video duration is out of range")
     rate, offset = linear_map(anchors)
-    chain = [FROM_ZERO]
+    chain = [*mix_tracks(audio.tracks), FROM_ZERO]
     if offset > 0:
         trim_samples = offset * audio.sample_rate
         if not math.isfinite(trim_samples):
@@ -1123,7 +1152,7 @@ class App:
             lock = self._locks[item.id]
         with lock:
             if item.id not in self._envelopes:
-                self._envelopes[item.id] = envelope(item.path)
+                self._envelopes[item.id] = envelope(item.path, item.tracks)
             return self._envelopes[item.id]
 
 

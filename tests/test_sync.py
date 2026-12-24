@@ -517,7 +517,7 @@ def test_page_plays_a_late_file_from_zero(sync, ffmpeg, tmp_path, suffix):
 
     item = sync.play_from_zero(late, folder)
     assert item.played.parent == folder
-    has_picture, duration, rate, start, _ = sync.probe(item.played)
+    has_picture, duration, rate, start, *_ = sync.probe(item.played)
     assert (has_picture, rate) == (True, 48_000)
     assert start == pytest.approx(0, abs=0.03)
     # Matroska counts the late start as part of the duration.
@@ -618,7 +618,7 @@ def test_a_file_without_a_length_is_played_from_a_copy_that_has_one(
     assert (
         "endless" + suffix + " does not say how long it is" in capsys.readouterr().out
     )
-    has_picture, duration, rate, begins, _ = sync.probe(item.played)
+    has_picture, duration, rate, begins, *_ = sync.probe(item.played)
     assert (has_picture, rate) == (True, 48_000)
     assert begins == pytest.approx(0, abs=0.03)
     assert item.duration == duration == pytest.approx(3, abs=0.1)
@@ -725,7 +725,7 @@ def test_a_file_without_an_index_is_played_from_a_copy_that_has_one(
     assert f"{name} has no index: making a temporary copy" in capsys.readouterr().out
     assert (item.path, item.warning) == (talk.path, "")
     assert item.played.suffix == copied_to
-    has_picture, duration, rate, start, copied = sync.probe(item.played)
+    has_picture, duration, rate, start, copied, _ = sync.probe(item.played)
     assert (has_picture, rate) == (False, talk.sample_rate)
     assert start == pytest.approx(0, abs=0.03)
     assert copied[1] == talk.kind[1] and copied not in sync.INDEXED
@@ -753,6 +753,151 @@ def test_a_failed_copy_of_a_file_without_an_index_is_no_dead_end(
     assert command in capsys.readouterr().out
     subprocess.run(shlex.split(command), check=True, capture_output=True)
     [made] = sync.discover([by_hand])
+    assert sync.play_from_zero(made, tmp_path) is made
+
+
+# --- recorder files with several tracks --------------------------------------------------
+
+
+def recorder_file(
+    path: Path, tracks: int, loudness: float = 0.1, rate: int = 16_000
+) -> Path:
+    """4 s with one tone per track: 300 Hz, 400 Hz, and so on."""
+    pitch = 300 + 100 * np.arange(tracks)
+    t = np.arange(4 * rate)[:, None] / rate
+    return write_wav(path, loudness * np.sin(2 * np.pi * pitch * t), rate)
+
+
+def tones(path: Path, tracks: int) -> tuple[list[float], float]:
+    """How loud each track is in this mono file, and all that is no track."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ar", "16000",
+         "-f", "f32le", "-"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    sound = np.frombuffer(raw.stdout, "<f4")[16_000:32_000]
+    level = np.abs(np.fft.rfft(sound * np.hanning(16_000))) / 4_000
+    found = [float(level[300 + 100 * k]) for k in range(tracks)]
+    for k in range(tracks):
+        level[298 + 100 * k : 303 + 100 * k] = 0
+    return found, float(np.hypot.reduce(level))
+
+
+@pytest.fixture
+def picture(ffmpeg, tmp_path) -> Path:
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5:d=6",
+         str(clip)],
+        check=True,
+    )  # fmt: skip
+    return clip
+
+
+@pytest.mark.parametrize("tracks", [3, 6, 9])
+def test_no_track_of_a_recorder_is_lost(
+    sync, restore, picture, tmp_path, capsys, tracks
+):
+    """ffmpeg takes 3 or 6 for surround sound, and cannot mix or encode 9."""
+    recording = recorder_file(tmp_path / "talk.wav", tracks)
+    video, talk = sync.discover([picture, recording])
+    exported, decoded = tmp_path / "out.mp4", tmp_path / "decoded.wav"
+    command = sync.export_command(video, talk, [{"video": 0, "audio": 0}], exported)
+    subprocess.run(command, check=True, capture_output=True)
+    assert restore.decode(recording, decoded) == 16_000
+    played = sync.play_from_zero(talk, tmp_path).played
+    assert f"talk.wav has {tracks} tracks: making a" in capsys.readouterr().out
+    assert played.suffix == ".mp4"
+    for path in (exported, decoded, played):
+        found, rest = tones(path, tracks)
+        assert found == pytest.approx([0.1] * tracks, abs=0.01)
+        assert rest < 0.01
+
+
+@pytest.mark.parametrize(
+    ("names", "downmix"),
+    [
+        ([], [0.071, 0.071]),
+        (["-ac", "6", "-channel_layout", "5.1"], [0.071, 0.071, 0.1, 0, 0.05, 0.05]),
+    ],
+    ids=["stereo", "surround"],
+)
+def test_stereo_and_surround_sound_stay_as_they_are(
+    sync, restore, picture, tmp_path, names, downmix
+):
+    recording = recorder_file(tmp_path / "talk.wav", len(downmix))
+    named = tmp_path / "named.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", recording, *names, named], check=True
+    )
+    video, sound = sync.discover([picture, named])
+    assert sync.play_from_zero(sound, tmp_path) is sound
+    command = sync.export_command(video, sound, [{"video": 0, "audio": 0}], tmp_path)
+    assert "pan=" not in " ".join(command)
+    restore.decode(named, tmp_path / "decoded.wav")
+    found, _ = tones(tmp_path / "decoded.wav", len(downmix))
+    assert found == pytest.approx(downmix, abs=0.005)
+
+
+def test_auto_sync_hears_the_track_that_ffmpeg_takes_for_a_subwoofer(
+    sync, ffmpeg, tmp_path
+):
+    talk = 0.3 * speech_like(60, ANALYSIS_RATE, seed=1)
+    alone = write_wav(tmp_path / "alone.wav", talk, ANALYSIS_RATE)
+    third = np.stack([0 * talk, 0 * talk, talk], axis=1)
+    recording = write_wav(tmp_path / "third.wav", third, ANALYSIS_RATE)
+    [item] = sync.discover([recording])
+    heard, expected = sync.App([item]).envelope(item), sync.envelope(alone)
+    assert expected.max() > -30
+    assert np.allclose(heard.clip(-60), expected.clip(-60), atol=0.2)
+
+
+def test_loud_tracks_do_not_clip(sync, restore, ffmpeg, tmp_path):
+    recording = recorder_file(tmp_path / "loud.wav", 6, loudness=0.5, rate=96_000)
+    [loud] = sync.discover([recording])
+    played = sync.play_from_zero(loud, tmp_path).played
+    assert np.abs(decoded(played, sync)).max() < 0.95 * 32768
+    found, rest = tones(played, 6)
+    assert rest < 0.1 * np.hypot.reduce(found)
+    # Here nothing is limited yet, the last step does that.
+    assert restore.decode(recording, tmp_path / "decoded.wav") == 48_000
+    found, rest = tones(tmp_path / "decoded.wav", 6)
+    assert found == pytest.approx([0.5] * 6, abs=0.01)
+    assert rest < 0.01
+
+
+def test_tracks_that_start_after_the_picture_stay_there(
+    sync, restore, picture, tmp_path
+):
+    recording = recorder_file(tmp_path / "talk.wav", 3)
+    clip = tmp_path / "late.mov"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(picture), "-guess_layout_max", "0",
+         "-itsoffset", "1.5", "-i", str(recording), "-c", "copy", str(clip)],
+        check=True,
+    )  # fmt: skip
+    [late] = sync.discover([clip])
+    assert late.is_video and late.tracks == 3
+    assert sync.play_from_zero(late, tmp_path) is late  # the page gets the picture
+    restore.decode(clip, tmp_path / "decoded.wav")
+    heard = sync.App([late]).envelope(late)
+    for db in (heard, sync.envelope(tmp_path / "decoded.wav")):
+        onset = int(np.argmax(db > db.max() - 20)) / sync.ENV_RATE
+        assert onset == pytest.approx(1.5, abs=0.02)
+
+
+def test_a_failed_copy_of_a_recorder_file_is_no_dead_end(
+    sync, ffmpeg, tmp_path, monkeypatch, capsys
+):
+    [talk] = sync.discover([recorder_file(tmp_path / "talk.wav", 3)])
+    full = sync.shutil.disk_usage(tmp_path)._replace(free=0)
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda path: full)
+    warning = sync.play_from_zero(talk, tmp_path).public()["warning"]
+    assert "talk.wav has 3 tracks, so the page may not play all of them." in warning
+    by_hand = capsys.readouterr().out.splitlines()[-1]
+    subprocess.run(shlex.split(by_hand), check=True, capture_output=True)
+    [made] = sync.discover([tmp_path / "talk.from-zero.mp4"])
+    assert tones(made.path, 3)[0] == pytest.approx([0.1] * 3, abs=0.01)
     assert sync.play_from_zero(made, tmp_path) is made
 
 
