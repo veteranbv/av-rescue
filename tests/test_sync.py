@@ -238,6 +238,99 @@ def test_envelope_keeps_late_audio_in_place(sync, ffmpeg, tmp_path):
     assert onset == pytest.approx(1.5, abs=0.05)
 
 
+# --- files that start late ---------------------------------------------------------------
+
+
+def late_clip(tmp_path: Path, suffix: str, start: float = 1.5) -> Path:
+    """Three seconds of picture and sound whose own times begin at `start`."""
+    clip = tmp_path / f"late{suffix}"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=3",
+         "-f", "lavfi", "-i", "sine=r=48000:d=3", "-c:v", "mpeg4", "-c:a", "aac",
+         "-output_ts_offset", str(start), str(clip)],
+        check=True,
+    )  # fmt: skip
+    return clip
+
+
+@pytest.mark.parametrize("suffix", [".mp4", ".mov", ".mkv"])
+def test_page_plays_a_late_file_from_zero(sync, ffmpeg, tmp_path, suffix):
+    """Browsers show a file's own times; the export counts from its start."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    [late] = sync.discover([late_clip(tmp_path, suffix)])
+    assert late.start == pytest.approx(1.5, abs=0.05)
+
+    item = sync.play_from_zero(late, folder)
+    assert item.played.parent == folder
+    has_picture, duration, rate, start = sync.probe(item.played)
+    assert (has_picture, rate) == (True, 48_000)
+    assert start == pytest.approx(0, abs=0.03)
+    # Matroska counts the late start as part of the duration.
+    assert item.duration == duration == pytest.approx(3, abs=0.1)
+    # The export still reads the recording itself.
+    assert (item.path, item.warning) == (late.path, "")
+
+
+@pytest.mark.parametrize("start", [0, 0.04])
+def test_a_file_that_starts_near_zero_is_not_copied(sync, tmp_path, start):
+    item = dataclasses.replace(
+        media(sync, str(tmp_path / "talk.mp4"), True, 10, 48_000), start=start
+    )
+    assert sync.play_from_zero(item, tmp_path) is item
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("cause", ["disk", "ffmpeg", "still late", "folder"])
+def test_a_failed_copy_leaves_nothing_and_says_what_to_do(
+    sync, ffmpeg, tmp_path, monkeypatch, capsys, cause
+):
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    [late] = sync.discover([late_clip(tmp_path, ".mp4")])
+    if cause == "disk":
+        full = sync.shutil.disk_usage(tmp_path)._replace(free=1000)
+        monkeypatch.setattr(sync.shutil, "disk_usage", lambda path: full)
+        reason = "not enough free disk space"
+    elif cause == "folder":
+        folder.rmdir()
+        reason = "No such file or directory"
+    else:
+        tool = tmp_path / "bin" / "ffmpeg"
+        tool.parent.mkdir()
+        if cause == "ffmpeg":
+            script = f'"{sync.shutil.which("ffmpeg")}" "$@"; echo no room >&2; exit 1'
+        else:
+            script = f'for last in "$@"; do :; done; cp "{late.path}" "$last"'
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tool.parent), prepend=os.pathsep)
+        reason = "no room" if cause == "ffmpeg" else "the copy is unusable"
+
+    item = sync.play_from_zero(late, folder)
+    assert item.played is None
+    assert f"late.mp4 starts at {late.start:.2f} s" in item.public()["warning"]
+    said = capsys.readouterr().out
+    assert reason in said
+    assert f"-c copy {tmp_path / 'late.from-zero.mp4'}" in said
+    assert cause == "folder" or list(folder.iterdir()) == []
+
+
+def test_an_unknown_container_is_converted_by_hand(
+    sync, ffmpeg, tmp_path, monkeypatch, capsys
+):
+    """Copying may be what failed, so the printed command does not copy."""
+    clip = late_clip(tmp_path, ".mkv").rename(tmp_path / "late.other")
+    [late] = sync.discover([clip])
+    assert sync.play_from_zero(late, tmp_path).played.suffix == ".mp4"
+
+    full = sync.shutil.disk_usage(tmp_path)._replace(free=0)
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda path: full)
+    sync.play_from_zero(late, tmp_path)
+    said = capsys.readouterr().out
+    assert f"-map 0:v:0 -map 0:a:0 {tmp_path / 'late.from-zero.mp4'}" in said
+
+
 # --- saved state -----------------------------------------------------------------------
 
 
@@ -322,6 +415,28 @@ def test_serves_media_list(server):
     status, _, body = request(server, "/api/media")
     assert status == 200
     assert [m["kind"] for m in json.loads(body)["media"]] == ["video", "audio"]
+
+
+def test_serves_the_copy_that_starts_at_zero(sync, server, tmp_path):
+    copy = tmp_path / "copy.m4a"
+    copy.write_bytes(b"copy")
+    app = sync.App(
+        [
+            dataclasses.replace(
+                media(sync, str(tmp_path / "rec.wav"), False, 10, 8000), played=copy
+            )
+        ]
+    )
+    handler = type("CopyHandler", (sync.Handler,), {"app": app})
+    httpd = sync.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        status, headers, body = request(httpd.server_address[1], "/media/m")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert (status, body) == (200, b"copy")
+    assert headers["Content-Type"] == "audio/mp4"
 
 
 def test_serves_byte_ranges(server):

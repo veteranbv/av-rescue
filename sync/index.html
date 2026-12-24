@@ -361,7 +361,9 @@ async function chooseAudio(audio) {
   ]);
   if (token !== S.loadToken) return;
   S.envV = envV; S.envA = envA;
-  if (!envA) setMsg($("syncMsg"), "Could not analyze this audio file; you can still sync by ear.", "warn");
+  const warnings = [S.video.warning, audio.warning,
+    envA ? "" : "Could not analyze this audio file; you can still sync by ear."].filter(Boolean);
+  if (warnings.length) setMsg($("syncMsg"), warnings.join(" "), "warn");
   S.anchors = saved.anchors || [];
   $("saveState").textContent = saved.anchors ? "Loaded saved sync" : "";
   setMode(S.anchors.length ? "locked" : "find");

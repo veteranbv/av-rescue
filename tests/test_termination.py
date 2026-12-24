@@ -236,6 +236,76 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code, nohup):
                 os.kill(child, signal.SIGKILL)
 
 
+@pytest.mark.parametrize("copying", [True, False], ids=["copying", "serving"])
+@pytest.mark.parametrize(
+    ("stop", "code"),
+    [(signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, None)],
+    ids=["term", "hup", "int"],
+)
+def test_sync_stop_drops_the_copies_for_the_page(tmp_path, ffmpeg, stop, code, copying):
+    """The copy of a file that starts late can be as large as the recording."""
+    real_ffmpeg = shutil.which("ffmpeg")
+    clip = tmp_path / "late.mkv"
+    subprocess.run(
+        [real_ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=3",
+         "-c:v", "mpeg4", "-output_ts_offset", "1.5", str(clip)],
+        check=True,
+    )  # fmt: skip
+    tone = write_wav(tmp_path / "tone.wav", np.full(16_000, 0.2), 8_000)
+    pid_file = tmp_path / "copy.pid"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "ffmpeg"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        "    */av-sync-*/m0.mkv)\n"
+        '      printf partial > "$arg"\n'
+        f'      echo $$ > "{pid_file}"\n'
+        "      exec sleep 60\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec "{real_ffmpeg}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = os.environ.copy()
+    if copying:
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["TMPDIR"] = str(scratch)
+    log = tmp_path / "log"
+    with log.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "sync" / "sync.py"), str(clip), str(tone),
+             "--no-browser", "--port", "0"],
+            env=env,
+            start_new_session=True,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+        )  # fmt: skip
+    try:
+
+        def ready() -> bool:
+            if copying:
+                return pid_file.exists() and pid_file.read_text().endswith("\n")
+            return b"av-sync running at " in log.read_bytes()
+
+        _wait(ready, 15, "sync never got this far")
+        assert len(list(scratch.glob("av-sync-*/m0.mkv"))) == 1
+        os.kill(proc.pid, stop)
+        if code is None:  # Ctrl+C is how to end the server, but not a copy.
+            code = 130 if copying else 0
+        assert proc.wait(timeout=10) == code, log.read_text()
+        assert list(scratch.iterdir()) == []
+        assert "Traceback" not in log.read_text()
+        assert not copying or not _alive(int(pid_file.read_text()))
+    finally:
+        _stop(proc)
+
+
 def _fake_restore_bin(
     tmp_path: Path,
     real_ffmpeg: str,
