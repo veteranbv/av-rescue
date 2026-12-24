@@ -740,7 +740,7 @@ class ExportJob:
             try:
                 file = partial.stat()
                 now = (self.status().get("progress"), file.st_size, file.st_mtime_ns)
-            except FileNotFoundError:
+            except OSError:  # not written yet, or its disk is gone
                 now = None
             if now != seen:
                 seen, since = now, time.monotonic()
