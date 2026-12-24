@@ -63,7 +63,7 @@ Init ==
     /\ childProc = "none"
 
 \* Enter TemporaryDirectory and launch ffmpeg decode into workDir.
-EnterWorkDirAndDecode == \* restore/restore.py:312-332
+EnterWorkDirAndDecode == \* restore/restore.py:315-335
     /\ phase = "init"
     /\ workDir' = "present"
     /\ childProc' = "running"
@@ -74,7 +74,7 @@ EnterWorkDirAndDecode == \* restore/restore.py:312-332
         >>
 
 \* Decode finishes and intermediate cleanup stages (wpe/denoise/level/sidon) run in workDir.
-DecodeDoneStartStages == \* restore/restore.py:333-363
+DecodeDoneStartStages == \* restore/restore.py:336-366
     /\ phase = "decoding"
     /\ childProc = "running"
     /\ childProc' = "running"
@@ -85,7 +85,7 @@ DecodeDoneStartStages == \* restore/restore.py:333-363
         >>
 
 \* Pre-master loudness check succeeds and mkstemp creates hidden partial beside dst.
-StagesDoneCreatePartial == \* restore/restore.py:364-377
+StagesDoneCreatePartial == \* restore/restore.py:367-380
     /\ phase = "processing"
     /\ childProc = "running"
     /\ partialFile' = "empty"
@@ -97,7 +97,7 @@ StagesDoneCreatePartial == \* restore/restore.py:364-377
         >>
 
 \* Mastering pass 1 starts writing into the hidden partial file beside dst.
-StartMasterPass1 == \* restore/restore.py:382-391
+StartMasterPass1 == \* restore/restore.py:385-394
     /\ phase = "master_prep"
     /\ partialFile' = "writing"
     /\ childProc' = "running"
@@ -108,7 +108,7 @@ StartMasterPass1 == \* restore/restore.py:382-391
         >>
 
 \* Mastering pass 1 ffmpeg exits 0 and measure(partial) runs.
-MasterPass1Done == \* restore/restore.py:392
+MasterPass1Done == \* restore/restore.py:395
     /\ phase = "master_pass1"
     /\ childProc = "running"
     /\ partialFile' = "pass1_ready"
@@ -120,7 +120,7 @@ MasterPass1Done == \* restore/restore.py:392
         >>
 
 \* Pass 1 meets loudness tolerance: atomically publish partial -> dst.
-MeasurePass1Publish == \* restore/restore.py:392-402
+MeasurePass1Publish == \* restore/restore.py:395-405
     /\ phase = "measure_pass1"
     /\ dstFile' = PublishedOutput
     /\ partialFile' = "absent"
@@ -131,7 +131,7 @@ MeasurePass1Publish == \* restore/restore.py:392-402
     /\ UNCHANGED <<sigtermArmed, repeatSigtermSeen, workDir, initialDst>>
 
 \* Pass 1 fell short by more than CORRECTION_THRESHOLD: start pass 2 into partial.
-MeasurePass1NeedsPass2 == \* restore/restore.py:383-397
+MeasurePass1NeedsPass2 == \* restore/restore.py:386-400
     /\ phase = "measure_pass1"
     /\ partialFile' = "writing"
     /\ childProc' = "running"
@@ -142,7 +142,7 @@ MeasurePass1NeedsPass2 == \* restore/restore.py:383-397
         >>
 
 \* Mastering pass 2 ffmpeg exits 0 and measure(partial) runs.
-MasterPass2Done == \* restore/restore.py:392
+MasterPass2Done == \* restore/restore.py:395
     /\ phase = "master_pass2"
     /\ childProc = "running"
     /\ partialFile' = "final_ready"
@@ -154,7 +154,7 @@ MasterPass2Done == \* restore/restore.py:392
         >>
 
 \* Pass 2 measurement succeeds: atomically publish partial -> dst.
-MeasurePass2Publish == \* restore/restore.py:392-402
+MeasurePass2Publish == \* restore/restore.py:395-405
     /\ phase = "measure_pass2"
     /\ dstFile' = PublishedOutput
     /\ partialFile' = "absent"
@@ -165,7 +165,7 @@ MeasurePass2Publish == \* restore/restore.py:392-402
     /\ UNCHANGED <<sigtermArmed, repeatSigtermSeen, workDir, initialDst>>
 
 \* Any active stage fails (CalledProcessError or silent-audio fail()) and unwinds.
-StageFailure == \* restore/restore.py:366-367, restore/restore.py:393-394, restore/restore.py:436-437
+StageFailure == \* restore/restore.py:369-370, restore/restore.py:396-397, restore/restore.py:439-440
     /\ phase \in ActivePhases
     /\ childProc' = IF childProc = "running" THEN "exited_err" ELSE "none"
     /\ exitKind' = "error"
@@ -178,7 +178,7 @@ StageFailure == \* restore/restore.py:366-367, restore/restore.py:393-394, resto
 \* SIGINT and SIGHUP take the same handler, so SIGTERM stands for all three.
 \* SIGTERM disarms repeat SIGTERM, subprocess.run kills/reaps active child,
 \* and unwinds into finally + TemporaryDirectory cleanup.
-ReceiveSigterm == \* restore/restore.py:423-427
+ReceiveSigterm == \* restore/restore.py:426-430
     /\ phase \in ActivePhases
     /\ sigtermArmed
     /\ sigtermArmed' = FALSE
@@ -188,7 +188,7 @@ ReceiveSigterm == \* restore/restore.py:423-427
     /\ UNCHANGED <<repeatSigtermSeen, workDir, partialFile, published, initialDst, dstFile>>
 
 \* Repeat SIGTERM during finally / TemporaryDirectory cleanup is ignored (SIG_IGN).
-RepeatSigtermIgnored == \* restore/restore.py:425-426
+RepeatSigtermIgnored == \* restore/restore.py:428-429
     /\ phase = "cleaning"
     /\ ~sigtermArmed
     /\ ~repeatSigtermSeen
@@ -199,7 +199,7 @@ RepeatSigtermIgnored == \* restore/restore.py:425-426
         >>
 
 \* finally unlinks unpublished partial and TemporaryDirectory removes workDir.
-FinalizeCleanup == \* restore/restore.py:312, restore/restore.py:403-405
+FinalizeCleanup == \* restore/restore.py:315, restore/restore.py:406-408
     /\ phase = "cleaning"
     /\ partialFile' = IF ~published THEN "absent" ELSE partialFile
     /\ workDir' = "absent"

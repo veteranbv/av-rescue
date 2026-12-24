@@ -184,7 +184,10 @@ def uv_script(name: str, *args: str | Path) -> None:
         code = proc.wait()
     except BaseException:
         with contextlib.suppress(OSError):  # It may have ended just now.
-            os.killpg(proc.pid, signal.SIGKILL)
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:  # Windows
+                proc.kill()
         proc.wait()
         raise
     if code:

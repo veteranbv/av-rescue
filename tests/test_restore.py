@@ -1,3 +1,5 @@
+import os
+import signal
 import subprocess
 import wave
 
@@ -95,3 +97,35 @@ def test_restore_stop_handler_disarms_every_stop_signal(restore, monkeypatch):
     assert calls == [
         (getattr(restore.signal, name), restore.signal.SIG_IGN) for name in names
     ]
+
+
+def test_stop_reaches_the_program_without_process_groups(
+    restore, tmp_path, monkeypatch
+):
+    """Windows has no killpg, and no SIGKILL either."""
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\nexec sleep 60\n")
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.delattr(os, "killpg")
+    monkeypatch.delattr(signal, "SIGKILL")
+    started = []
+
+    class Interrupted(subprocess.Popen):
+        def wait(self, timeout=None):
+            if self not in started:
+                started.append(self)
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+        def kill(self):
+            self.send_signal(9)
+
+    monkeypatch.setattr(subprocess, "Popen", Interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            restore.uv_script("wpe.py")
+        assert started[0].returncode == -9
+    finally:
+        started[0].kill()
+        started[0].wait(timeout=10)
