@@ -31,8 +31,8 @@ last-modified commit automatically on `main` (and PR diffs via `--pr-base`).
 
 ### Sync Export Lifecycle (`SyncExportLifecycle`)
 
-- **Guarded promise:** Stopping the sync server (or receiving repeated SIGTERM)
-  while an export is starting, running, or finishing never orphans `ffmpeg`,
+- **Guarded promise:** Stopping the sync server (also with repeated Ctrl+C or
+  SIGTERM) while an export is starting, running, or finishing never orphans `ffmpeg`,
   never leaves a `.partial` file behind, never commits an incomplete or
   cancelled export over the target output, and keeps concurrent exports
   mutually exclusive.

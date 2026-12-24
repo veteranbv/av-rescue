@@ -2,7 +2,7 @@
 \* @covers: sync/sync.py
 \* Models ExportJob + serve() + SIGTERM shutdown in sync/sync.py.
 \* Verifies atomic spawn/tracking under _lock, post-exit partial cleanup,
-\* no commit after cancel, and repeat-SIGTERM immunity during teardown.
+\* no commit after cancel, and that repeat SIGINT or SIGTERM cannot stop teardown.
 \*
 \* Scope and exclusions:
 \* - Bounded to MaxExports sequential export attempts in a single server run.
@@ -13,8 +13,8 @@ CONSTANT MaxExports
 
 VARIABLES
     mainState,              \* {"serving", "cancelling_term", "cancelling_join", "cancelling_clean", "exited"}
-    sigtermArmed,           \* BOOLEAN: TRUE until _handle_sigterm sets SIG_IGN
-    repeatSigtermSeen,      \* BOOLEAN: tracks repeat SIGTERM safely ignored during cleanup
+    sigtermArmed,           \* BOOLEAN: TRUE until serve() ignores SIGINT and SIGTERM
+    repeatSigtermSeen,      \* BOOLEAN: a repeat SIGINT or SIGTERM was ignored during cleanup
     jobState,               \* {"idle", "running", "done", "error"} (ExportJob._status["state"])
     cancelled,              \* BOOLEAN (ExportJob._cancelled)
     trackedProc,            \* {"none", "live"} (ExportJob._proc /= None)
@@ -237,9 +237,9 @@ WorkerReportErr == \* sync/sync.py:640-645
         cancelSnapPartial, exportsStarted, committedBeforeCancel
         >>
 
-\* Main thread receives SIGTERM (or SIGINT), disarms repeat SIGTERM, and enters
-\* serve() finally -> ExportJob.cancel() lock section.
-ReceiveSigterm == \* sync/sync.py:525-529, sync/sync.py:965-966, sync/sync.py:995-998
+\* Main thread receives SIGTERM or SIGINT, enters serve() finally, ignores both
+\* signals from then on, and takes the ExportJob.cancel() lock section.
+ReceiveSigterm == \* sync/sync.py:525-529, sync/sync.py:965-969, sync/sync.py:998-1001
     /\ mainState = "serving"
     /\ sigtermArmed
     /\ sigtermArmed' = FALSE
@@ -252,8 +252,8 @@ ReceiveSigterm == \* sync/sync.py:525-529, sync/sync.py:965-966, sync/sync.py:99
         procState, partialFile, outFile, exportsStarted, committedBeforeCancel
         >>
 
-\* A second SIGTERM arriving during cancel() is ignored because SIG_IGN is set.
-RepeatSigtermIgnored == \* sync/sync.py:997
+\* A second SIGINT or SIGTERM during cancel() is ignored because SIG_IGN is set.
+RepeatSigtermIgnored == \* sync/sync.py:967-968
     /\ mainState \in {"cancelling_term", "cancelling_join", "cancelling_clean"}
     /\ ~sigtermArmed
     /\ ~repeatSigtermSeen

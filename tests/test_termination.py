@@ -17,6 +17,7 @@ from pathlib import Path
 
 import http.client
 import numpy as np
+import pytest
 
 from conftest import write_wav
 
@@ -93,8 +94,19 @@ def test_restore_sigterm_removes_intermediate_audio(tmp_path, ffmpeg):
                 os.kill(child, signal.SIGKILL)
 
 
-def test_sync_sigterm_drops_partial_export(tmp_path, ffmpeg):
-    """A SIGTERM mid-export deletes the partial file and stops ffmpeg."""
+@pytest.mark.parametrize(
+    ("signals", "code"),
+    [
+        pytest.param([signal.SIGTERM], 128 + signal.SIGTERM, id="term"),
+        pytest.param([signal.SIGINT, signal.SIGINT], 0, id="int-int"),
+        pytest.param([signal.SIGINT, signal.SIGTERM], 0, id="int-term"),
+        pytest.param(
+            [signal.SIGTERM, signal.SIGINT], 128 + signal.SIGTERM, id="term-int"
+        ),
+    ],
+)
+def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
+    """Stopping mid-export deletes the partial file and ffmpeg, also when asked twice."""
     real_ffmpeg = shutil.which("ffmpeg")
     tone = write_wav(tmp_path / "tone.wav", np.full(16_000, 0.2), 8_000)
     clip = tmp_path / "clip.mp4"
@@ -121,6 +133,7 @@ def test_sync_sigterm_drops_partial_export(tmp_path, ffmpeg):
     partial = tmp_path / ".clip.synced.partial.mp4"
     final = tmp_path / "clip.synced.mp4"
     pid_file = tmp_path / "encoder.pid"
+    stopping = tmp_path / "encoder.stopping"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     wrapper = bin_dir / "ffmpeg"
@@ -129,10 +142,12 @@ def test_sync_sigterm_drops_partial_export(tmp_path, ffmpeg):
         'for arg in "$@"; do\n'
         '  case "$arg" in\n'
         "    *.partial.*)\n"
+        "      trap '' INT\n"
+        f"""      trap ': > "{stopping}"; sleep 1; exit 255' TERM\n"""
         "      sleep 0.3\n"
         f'      echo $$ > "{pid_file}"\n'
         '      printf partial > "$arg"\n'
-        "      exec sleep 60\n"
+        "      while :; do sleep 0.05; done\n"
         "      ;;\n"
         "  esac\n"
         "done\n"
@@ -188,8 +203,11 @@ def test_sync_sigterm_drops_partial_export(tmp_path, ffmpeg):
         status = conn.getresponse().status
         assert status == 200, log
         _wait(partial.exists, 10, f"export never wrote a partial file\n{log}")
-        os.kill(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=10)
+        os.kill(proc.pid, signals[0])
+        for repeat in signals[1:]:
+            _wait(stopping.exists, 10, "ffmpeg was never asked to stop")
+            os.kill(proc.pid, repeat)
+        assert proc.wait(timeout=10) == code
         assert not partial.exists()
         assert not final.exists()
         assert not _alive(int(pid_file.read_text()))
