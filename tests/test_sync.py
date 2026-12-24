@@ -598,11 +598,31 @@ def test_serves_byte_ranges(server):
     [
         {"Origin": "https://example.com"},
         {"Host": "attacker.example"},
+        # What browsers send when another page embeds the video or this page.
+        {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "video"},
+        {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"},
+        # A page from another port of this computer.
+        {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "video"},
     ],
 )
 def test_refuses_other_sites(server, headers):
-    status, _, _ = request(server, "/api/media", headers)
-    assert status == 403
+    for path in ("/", "/api/media", "/media/m1"):
+        assert request(server, path, headers)[0] == 403
+
+
+@pytest.mark.parametrize(
+    "site,dest",
+    [
+        ("same-origin", "video"),  # the page's own player
+        ("same-origin", "empty"),  # the page's own requests
+        ("none", "document"),  # a typed address
+        ("cross-site", "document"),  # a link in a note or a chat
+    ],
+)
+def test_serves_its_own_page_and_links_to_it(server, site, dest):
+    headers = {"Sec-Fetch-Site": site, "Sec-Fetch-Dest": dest}
+    assert request(server, "/", headers)[0] == 200
+    assert request(server, "/media/m1", headers)[0] == 200
 
 
 def test_unknown_media_is_404(server):

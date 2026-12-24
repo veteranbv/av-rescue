@@ -910,6 +910,14 @@ def is_allowed_origin(host: str | None, origin: str | None, port: int) -> bool:
     return origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
 
+def is_embedded(site: str | None, dest: str | None) -> bool:
+    """Whether a page of another origin asks for a part of itself.
+
+    Following a link from there is fine: only the user sees the result.
+    """
+    return site not in {None, "same-origin", "none"} and dest != "document"
+
+
 def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
     """Byte range from a Range header, None to send the whole file.
 
@@ -1072,10 +1080,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _check_origin(self) -> None:
         # Refuse requests that reach this port through another site: a
-        # rebinding DNS name (wrong Host) or a cross-site form (wrong Origin).
+        # rebinding DNS name (wrong Host), a cross-site form (wrong Origin), or
+        # a page that embeds the video, for which browsers send no Origin.
         port = self.server.server_address[1]
         if not is_allowed_origin(
             self.headers.get("Host"), self.headers.get("Origin"), port
+        ) or is_embedded(
+            self.headers.get("Sec-Fetch-Site"), self.headers.get("Sec-Fetch-Dest")
         ):
             raise ApiError(HTTPStatus.FORBIDDEN, "forbidden")
 

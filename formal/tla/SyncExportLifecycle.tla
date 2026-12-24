@@ -240,7 +240,7 @@ WorkerReportErr == \* sync/sync.py:827-831
 
 \* Main thread receives SIGTERM, SIGHUP or SIGINT, enters serve() finally, ignores
 \* all three from then on, and takes the ExportJob.cancel() lock section.
-ReceiveSigterm == \* sync/sync.py:672-676, sync/sync.py:1162-1164, sync/sync.py:1208-1210
+ReceiveSigterm == \* sync/sync.py:672-676, sync/sync.py:1173-1175, sync/sync.py:1219-1221
     /\ mainState = "serving"
     /\ sigtermArmed
     /\ sigtermArmed' = FALSE
@@ -254,7 +254,7 @@ ReceiveSigterm == \* sync/sync.py:672-676, sync/sync.py:1162-1164, sync/sync.py:
         >>
 
 \* A second SIGINT or SIGTERM during cancel() is ignored because SIG_IGN is set.
-RepeatSigtermIgnored == \* sync/sync.py:1139-1142
+RepeatSigtermIgnored == \* sync/sync.py:1150-1153
     /\ mainState \in {"cancelling_term", "cancelling_join", "cancelling_clean"}
     /\ ~sigtermArmed
     /\ ~repeatSigtermSeen
