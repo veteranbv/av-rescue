@@ -102,7 +102,7 @@ These are the details that cost real time, kept here so they do not cost yours.
 
 ## Privacy
 
-The sync server listens on 127.0.0.1 only and refuses requests whose Host or Origin header points anywhere else, which blocks other websites from reaching it through your browser. Nothing is uploaded. Downloads are limited to what uv fetches on each script's first run (Python packages, and a Python interpreter if you lack a suitable one) and, for `--sidon`, the Sidon and w2v-BERT 2.0 weights from Hugging Face.
+The sync server listens on 127.0.0.1 only and refuses requests that other websites make through your browser, so they cannot read, embed or control it. Following a link to it still works. Nothing is uploaded. Downloads are limited to what uv fetches on each script's first run (Python packages, and a Python interpreter if you lack a suitable one) and, for `--sidon`, the Sidon and w2v-BERT 2.0 weights from Hugging Face.
 
 ## Development
 
