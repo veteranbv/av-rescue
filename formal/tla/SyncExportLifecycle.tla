@@ -71,7 +71,7 @@ Init ==
 
 \* POST /api/export calls ExportJob.start() under _lock, recording _partial
 \* and starting the worker thread before releasing _lock.
-StartExport == \* sync/sync.py:673-697
+StartExport == \* sync/sync.py:677-701
     /\ mainState = "serving"
     /\ ~cancelled
     /\ jobState /= "running"
@@ -89,7 +89,7 @@ StartExport == \* sync/sync.py:673-697
         >>
 
 \* Worker enters _ffmpeg _lock after cancel() already set _cancelled.
-WorkerSpawnSkipCancelled == \* sync/sync.py:756-760
+WorkerSpawnSkipCancelled == \* sync/sync.py:760-764
     /\ workerState = "started"
     /\ cancelled
     /\ trackedPartial' = FALSE
@@ -102,7 +102,7 @@ WorkerSpawnSkipCancelled == \* sync/sync.py:756-760
         >>
 
 \* Worker checks ~_cancelled, spawns Popen, and stores _proc atomically under _lock.
-WorkerSpawnFfmpeg == \* sync/sync.py:756-764
+WorkerSpawnFfmpeg == \* sync/sync.py:760-768
     /\ workerState = "started"
     /\ ~cancelled
     /\ procState' = "running"
@@ -115,7 +115,7 @@ WorkerSpawnFfmpeg == \* sync/sync.py:756-764
         >>
 
 \* Popen fails (for example OSError) and _run exception boundary cleans up.
-WorkerSpawnError == \* sync/sync.py:744-750
+WorkerSpawnError == \* sync/sync.py:748-754
     /\ workerState = "started"
     /\ ~cancelled
     /\ partialFile' = "absent"
@@ -130,7 +130,7 @@ WorkerSpawnError == \* sync/sync.py:744-750
         >>
 
 \* Running ffmpeg creates and writes bytes into the hidden partial file.
-FfmpegWritePartial == \* sync/sync.py:761-776
+FfmpegWritePartial == \* sync/sync.py:765-780
     /\ procState = "running"
     /\ partialFile = "absent"
     /\ partialFile' = "writing"
@@ -142,7 +142,7 @@ FfmpegWritePartial == \* sync/sync.py:761-776
         >>
 
 \* Running ffmpeg finishes writing complete output and exits 0.
-FfmpegFinishOk == \* sync/sync.py:773-777
+FfmpegFinishOk == \* sync/sync.py:777-781
     /\ procState = "running"
     /\ partialFile = "writing"
     /\ procState' = "exited_ok"
@@ -155,7 +155,7 @@ FfmpegFinishOk == \* sync/sync.py:773-777
 
 \* Running ffmpeg exits non-zero (with or without partial bytes on disk).
 \* _stop_if_stuck() killing a stuck ffmpeg ends here too.
-FfmpegFinishErr == \* sync/sync.py:773-777
+FfmpegFinishErr == \* sync/sync.py:777-781
     /\ procState = "running"
     /\ procState' = "exited_err"
     /\ UNCHANGED <<
@@ -166,7 +166,7 @@ FfmpegFinishErr == \* sync/sync.py:773-777
         >>
 
 \* Worker finishes reading progress pipe and returns from proc.wait().
-WorkerProcWaited == \* sync/sync.py:777
+WorkerProcWaited == \* sync/sync.py:781
     /\ workerState = "reading"
     /\ procState \in {"exited_ok", "exited_err", "terminated"}
     /\ workerState' = "waited"
@@ -179,7 +179,7 @@ WorkerProcWaited == \* sync/sync.py:777
 
 \* Worker enters commit _lock after cancel() set _cancelled: unlinks partial,
 \* never replaces out.
-WorkerFinishCancelled == \* sync/sync.py:781-787
+WorkerFinishCancelled == \* sync/sync.py:785-791
     /\ workerState = "waited"
     /\ cancelled
     /\ partialFile' = "absent"
@@ -195,7 +195,7 @@ WorkerFinishCancelled == \* sync/sync.py:781-787
 
 \* Worker enters commit _lock with ~_cancelled and returncode == 0:
 \* atomically replaces out with partial and marks state done.
-WorkerCommitOk == \* sync/sync.py:788-796
+WorkerCommitOk == \* sync/sync.py:792-800
     /\ workerState = "waited"
     /\ ~cancelled
     /\ procState = "exited_ok"
@@ -213,7 +213,7 @@ WorkerCommitOk == \* sync/sync.py:788-796
 
 \* Worker enters commit _lock with ~_cancelled and non-zero returncode:
 \* unlinks partial and clears tracked handles before reading stderr tail.
-WorkerCleanupErr == \* sync/sync.py:797-799
+WorkerCleanupErr == \* sync/sync.py:801-803
     /\ workerState = "waited"
     /\ ~cancelled
     /\ procState \in {"exited_err", "terminated"}
@@ -228,7 +228,7 @@ WorkerCleanupErr == \* sync/sync.py:797-799
         >>
 
 \* Worker publishes final error message after reading stderr.
-WorkerReportErr == \* sync/sync.py:800-804
+WorkerReportErr == \* sync/sync.py:804-808
     /\ workerState = "err_reporting"
     /\ jobState' = "error"
     /\ workerState' = "idle"
@@ -240,7 +240,7 @@ WorkerReportErr == \* sync/sync.py:800-804
 
 \* Main thread receives SIGTERM, SIGHUP or SIGINT, enters serve() finally, ignores
 \* all three from then on, and takes the ExportJob.cancel() lock section.
-ReceiveSigterm == \* sync/sync.py:645-649, sync/sync.py:1135-1137, sync/sync.py:1175-1177
+ReceiveSigterm == \* sync/sync.py:649-653, sync/sync.py:1139-1141, sync/sync.py:1179-1181
     /\ mainState = "serving"
     /\ sigtermArmed
     /\ sigtermArmed' = FALSE
@@ -254,7 +254,7 @@ ReceiveSigterm == \* sync/sync.py:645-649, sync/sync.py:1135-1137, sync/sync.py:
         >>
 
 \* A second SIGINT or SIGTERM during cancel() is ignored because SIG_IGN is set.
-RepeatSigtermIgnored == \* sync/sync.py:1112-1115
+RepeatSigtermIgnored == \* sync/sync.py:1116-1119
     /\ mainState \in {"cancelling_term", "cancelling_join", "cancelling_clean"}
     /\ ~sigtermArmed
     /\ ~repeatSigtermSeen
@@ -267,7 +267,7 @@ RepeatSigtermIgnored == \* sync/sync.py:1112-1115
         >>
 
 \* cancel() terminates and waits for the snapshotted live ffmpeg child.
-CancelTerminateProc == \* sync/sync.py:650-656
+CancelTerminateProc == \* sync/sync.py:654-660
     /\ mainState = "cancelling_term"
     /\ cancelSnapProc
     /\ procState = "running"
@@ -280,7 +280,7 @@ CancelTerminateProc == \* sync/sync.py:650-656
         >>
 
 \* cancel() sees no live process (never started or already exited).
-CancelSkipTerminate == \* sync/sync.py:650
+CancelSkipTerminate == \* sync/sync.py:654
     /\ mainState = "cancelling_term"
     /\ (~cancelSnapProc \/ procState /= "running")
     /\ mainState' = "cancelling_join"
@@ -292,7 +292,7 @@ CancelSkipTerminate == \* sync/sync.py:650
         >>
 
 \* cancel() joins the worker thread before final partial cleanup and process exit.
-CancelJoinWorker == \* sync/sync.py:657-658
+CancelJoinWorker == \* sync/sync.py:661-662
     /\ mainState = "cancelling_join"
     /\ workerState = "idle"
     /\ mainState' = "cancelling_clean"
@@ -305,7 +305,7 @@ CancelJoinWorker == \* sync/sync.py:657-658
 
 \* cancel() clears handles, marks running status as cancelled, and unlinks any
 \* remaining partial file before the process exits.
-CancelFinalizeExit == \* sync/sync.py:659-667
+CancelFinalizeExit == \* sync/sync.py:663-671
     /\ mainState = "cancelling_clean"
     /\ partialFile' = IF (trackedPartial \/ cancelSnapPartial) THEN "absent" ELSE partialFile
     /\ trackedProc' = "none"

@@ -582,11 +582,15 @@ def export_command(
         # ffmpeg's other coders, its default included, can loop forever on
         # speech between stretches of digital silence.
         codec = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
+    # AVI does not store when to show a picture. Matroska needs that for video
+    # with B-frames, so ffmpeg has to work it out.
+    no_times = ["-fflags", "+genpts"] if video.path.suffix.lower() == ".avi" else []
     cmd = [
         "ffmpeg",
         "-hide_banner",
         "-nostdin",
         "-y",
+        *no_times,
         "-i",
         str(video.path),
         "-i",
