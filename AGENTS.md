@@ -69,6 +69,6 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
 
 | Mistake | Check |
 | --- | --- |
-| SIGTERM leaves intermediate audio or a partial export | `tests/test_termination.py`, `formal/tla/SyncExportLifecycle.tla`, `formal/tla/RestorePipelineLifecycle.tla` |
+| A stop signal leaves intermediate audio, a partial export or a running program | `tests/test_termination.py`, `formal/tla/SyncExportLifecycle.tla`, `formal/tla/RestorePipelineLifecycle.tla` |
 | An unpinned Hub download can change model weights | `tests/test_pinned_downloads.py` |
 | Parser, range, probe, or origin regressions on edge inputs | `tests/test_properties.py` |

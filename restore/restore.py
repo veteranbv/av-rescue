@@ -23,11 +23,13 @@ Needs ffmpeg/ffprobe and the DeepFilterNet `deep-filter` binary on PATH.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -67,6 +69,11 @@ SILENCE_LUFS = -70.0
 # are not worth another mastering pass.
 LOUDNESS_TOLERANCE = 1.0
 CORRECTION_THRESHOLD = LOUDNESS_TOLERANCE / 2
+
+# Ctrl+C, a stop request, and the terminal closing, which Windows does not have.
+STOP_SIGNALS = [signal.SIGINT, signal.SIGTERM]
+if hasattr(signal, "SIGHUP"):
+    STOP_SIGNALS.append(signal.SIGHUP)
 
 
 def fail(message: str) -> NoReturn:
@@ -169,9 +176,42 @@ def master_filter(gain_db: float, rate: int, samples: int) -> str:
 
 
 def uv_script(name: str, *args: str | Path) -> None:
-    subprocess.run(
-        ["uv", "run", "--script", str(HERE / name), *map(str, args)], check=True
-    )
+    cmd = ["uv", "run", "--script", str(HERE / name), *map(str, args)]
+    # uv runs the script as its own child, so give both a process group that
+    # can be stopped as one.
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        code = proc.wait()
+    except BaseException:
+        with contextlib.suppress(OSError):  # It may have ended just now.
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:  # Windows
+                proc.kill()
+        proc.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
+def check_format(path: Path) -> None:
+    """Write a moment of silence, to find out before the work if PCM fits there."""
+    test = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "anullsrc",
+         "-t", "0.1", "-c:a", "pcm_s16le", str(path)],
+        capture_output=True,
+    )  # fmt: skip
+    if test.returncode:
+        fail(f"cannot write 16-bit PCM audio to a {path.suffix} file; use .wav")
+
+
+def output_mode(dst: Path) -> int:
+    """The permissions dst has, or those a new file would get."""
+    if dst.exists():
+        return stat.S_IMODE(dst.stat().st_mode)
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
 
 
 def denoise(src: Path, dst: Path, deep_filter: str) -> None:
@@ -274,6 +314,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="av-rescue-") as tmp:
         work = Path(tmp)
+        out_suffix = dst.suffix or ".wav"
+        check_format(work / f"format-test{out_suffix}")
         stage = work / "0-input.wav"
         step("decode")
         ffmpeg(
@@ -331,7 +373,7 @@ def main() -> None:
         fd, raw_partial = tempfile.mkstemp(
             dir=dst.parent,
             prefix=f".{dst.stem}.partial-",
-            suffix=dst.suffix or ".wav",
+            suffix=out_suffix,
         )
         os.close(fd)
         partial = Path(raw_partial)
@@ -356,6 +398,9 @@ def main() -> None:
                 if args.loudness - final_lufs <= CORRECTION_THRESHOLD:
                     break
                 gain += args.loudness - final_lufs
+            # mkstemp keeps its files private. Some drives have no permissions.
+            with contextlib.suppress(OSError):
+                partial.chmod(output_mode(dst))
             partial.replace(dst)
             published = True
         finally:
@@ -378,17 +423,18 @@ def main() -> None:
         )
 
 
-def _handle_sigterm(signum: int, _frame: object) -> None:
-    # Ignore repeat SIGTERM while finally blocks remove intermediates and partials.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def _handle_stop(signum: int, _frame: object) -> None:
+    # Ignore repeats while finally blocks remove intermediates and partials.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     sys.exit(128 + signum)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, _handle_sigterm)
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # nohup ignores SIGHUP
+            signal.signal(sig, _handle_stop)
     try:
         main()
     except subprocess.CalledProcessError as e:
         fail(f"{Path(e.cmd[0]).name} failed (exit {e.returncode})")
-    except KeyboardInterrupt:
-        sys.exit(130)

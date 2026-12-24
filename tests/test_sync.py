@@ -394,7 +394,6 @@ def test_export_job_cancel_after_nonzero_exit_removes_partial(
 ):
     """Cancel arriving after ffmpeg exits non-zero must still remove the partial."""
     out = tmp_path / "clip.synced.mp4"
-    partial = out.with_name(f".{out.stem}.partial{out.suffix}")
     entered_wait = threading.Event()
     release_wait = threading.Event()
 
@@ -414,8 +413,8 @@ def test_export_job_cancel_after_nonzero_exit_removes_partial(
             release_wait.wait(timeout=5)
             return self.returncode
 
-    def fake_popen(*args, **kwargs):
-        partial.write_bytes(b"partial-bytes")
+    def fake_popen(argv, **kwargs):
+        Path(argv[-1]).write_bytes(b"partial-bytes")
         return FakeProc()
 
     monkeypatch.setattr(sync.subprocess, "Popen", fake_popen)
@@ -429,8 +428,7 @@ def test_export_job_cancel_after_nonzero_exit_removes_partial(
         job.cancel()
     finally:
         timer.cancel()
-    assert not partial.exists()
-    assert not out.exists()
+    assert list(tmp_path.iterdir()) == []
     assert job.status()["state"] == "error"
 
 
@@ -438,7 +436,6 @@ def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch
     """If cancel wins before the commit lock, existing out must not be replaced."""
     out = tmp_path / "clip.synced.mp4"
     out.write_bytes(b"previous-good-export")
-    partial = out.with_name(f".{out.stem}.partial{out.suffix}")
     ready_to_commit = threading.Event()
     release_commit = threading.Event()
 
@@ -458,8 +455,8 @@ def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch
             release_commit.wait(timeout=5)
             return 0
 
-    def fake_popen(*args, **kwargs):
-        partial.write_bytes(b"new-bytes")
+    def fake_popen(argv, **kwargs):
+        Path(argv[-1]).write_bytes(b"new-bytes")
         return FakeProc()
 
     monkeypatch.setattr(sync.subprocess, "Popen", fake_popen)
@@ -473,7 +470,7 @@ def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch
     finally:
         timer.cancel()
     assert out.read_bytes() == b"previous-good-export"
-    assert not partial.exists()
+    assert list(tmp_path.iterdir()) == [out]
     assert job.status()["state"] == "error"
 
 
@@ -495,6 +492,82 @@ def run_export(sync, tmp_path, script: str) -> tuple[dict, Path]:
         job.cancel()
 
 
+def test_two_servers_can_export_one_video(sync, tmp_path):
+    """Each writes its own file, so neither publishes a mix of both."""
+    fake = tmp_path / "ffmpeg"
+    fake.write_text(
+        "#!/bin/sh\nfor out; do :; done\n"
+        'echo "$1" > "$out"\n'
+        f'echo "$out" >> "{tmp_path}/started"\n'
+        f'while [ "$(wc -l < "{tmp_path}/started")" -lt 2 ]; do sleep 0.02; done\n'
+        'echo "$1" >> "$out"\n'
+    )
+    fake.chmod(0o755)
+    out = tmp_path / "clip.synced.mp4"
+    jobs = [sync.ExportJob(), sync.ExportJob()]
+    for name, job in zip("ab", jobs):
+        job.start([str(fake), name, str(out)], out, 10.0)
+    for job in jobs:
+        job._thread.join(timeout=15)
+        assert job.status()["state"] == "done"
+    assert out.read_text() in ("a\na\n", "b\nb\n")
+    assert list(tmp_path.glob(".clip.synced.partial*")) == []
+
+
+def test_export_removes_what_a_crash_left(sync, tmp_path):
+    """A killed server cannot clean up. The next export of that video does."""
+    dead, live, other = (
+        tmp_path / f".{name}.mp4"
+        for name in (
+            "clip.synced.partial-0123dead",
+            "clip.synced.partial-0123beef",
+            "clip2.synced.partial-0123dead",
+        )
+    )
+    for path in (dead, live, other):
+        path.write_bytes(b"left")
+    old = time.time() - sync.EXPORT_STALL_SECONDS - 60
+    os.utime(dead, (old, old))
+    os.utime(other, (old, old))
+    status, _ = run_export(sync, tmp_path, 'echo new > "$out"\n')
+    assert status["state"] == "done"
+    assert not dead.exists() and live.exists() and other.exists()
+
+
+def test_export_keeps_what_it_did_not_make_and_what_was_selected(sync, tmp_path):
+    """Someone may be rescuing the sound of an export that a crash cut short."""
+    names = ("0123dead", "4567dead", "89abdead", "saved")
+    left, chosen, linked, foreign = files = [
+        tmp_path / f".v.synced.partial-{name}.mp4" for name in names
+    ]
+    for path in files:
+        path.write_bytes(b"left")
+        os.utime(path, (0, 0))
+    link = tmp_path / "rescue.mp4"
+    link.symlink_to(linked)
+    app = sync.App(
+        [
+            media(sync, str(tmp_path / "v.mp4"), True, 10, None),
+            sync.Media("m1", chosen, chosen.name, True, 10, 48000),
+            sync.Media("m2", link, link.name, True, 10, 48000),
+        ]
+    )
+    app.media["m"].path.write_bytes(b"video")
+    out = tmp_path / "v.synced.mp4"
+    app.export.start(["false", str(out)], out, 10.0)
+    app.export._thread.join(timeout=15)
+    assert not left.exists()
+    assert chosen.exists() and linked.exists() and foreign.exists()
+
+
+def test_leftovers_are_found_for_a_name_with_brackets(sync, tmp_path):
+    left = tmp_path / ".talk [1].synced.partial-0123dead.mp4"
+    left.write_bytes(b"left")
+    os.utime(left, (0, 0))
+    sync.remove_abandoned(tmp_path / "talk [1].synced.mp4", [])
+    assert not left.exists()
+
+
 def test_stuck_export_is_stopped(sync, tmp_path, monkeypatch):
     """ffmpeg keeps reporting the same position when its encoder is stuck."""
     monkeypatch.setattr(sync, "EXPORT_STALL_SECONDS", 0.4)
@@ -507,7 +580,7 @@ def test_stuck_export_is_stopped(sync, tmp_path, monkeypatch):
     assert status["state"] == "error"
     assert "no progress" in status["error"]
     assert out.read_bytes() == b"previous-good-export"
-    assert not (tmp_path / ".clip.synced.partial.mp4").exists()
+    assert list(tmp_path.glob(".clip.synced.partial*")) == []
     with pytest.raises(ProcessLookupError):
         os.kill(int((tmp_path / "pid").read_text()), 0)
 
@@ -599,12 +672,15 @@ def test_write_state_cleans_temp_file_on_replace_error(sync, tmp_path, monkeypat
     assert not tmp_file.exists()
 
 
-def test_sync_sigterm_handler_disarms_repeat_sigterm(sync, monkeypatch):
+def test_sync_stop_handler_disarms_every_stop_signal(sync, monkeypatch):
     calls = []
     monkeypatch.setattr(
         sync.signal, "signal", lambda sig, handler: calls.append((sig, handler))
     )
     with pytest.raises(SystemExit) as exc_info:
-        sync._handle_sigterm(sync.signal.SIGTERM, None)
+        sync._handle_stop(sync.signal.SIGTERM, None)
     assert exc_info.value.code == 128 + sync.signal.SIGTERM
-    assert calls == [(sync.signal.SIGTERM, sync.signal.SIG_IGN)]
+    names = ("SIGINT", "SIGTERM", "SIGHUP")
+    assert calls == [
+        (getattr(sync.signal, name), sync.signal.SIG_IGN) for name in names
+    ]

@@ -1,9 +1,4 @@
-"""SIGTERM must not leave intermediate audio behind.
-
-restore.py grew a handler for this in 14475fe. sync.py's export still
-writes a partial file beside the video and only deletes it when the
-process exits normally.
-"""
+"""Stop signals must not leave intermediate audio or running programs behind."""
 
 import json
 import os
@@ -39,6 +34,11 @@ def _wait(ready, timeout: float, detail: str) -> None:
             return
         time.sleep(0.05)
     raise AssertionError(detail)
+
+
+def ignore_hangup() -> None:
+    """What nohup does before it starts a program."""
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -95,17 +95,26 @@ def test_restore_sigterm_removes_intermediate_audio(tmp_path, ffmpeg):
 
 
 @pytest.mark.parametrize(
-    ("signals", "code"),
+    ("signals", "code", "nohup"),
     [
-        pytest.param([signal.SIGTERM], 128 + signal.SIGTERM, id="term"),
-        pytest.param([signal.SIGINT, signal.SIGINT], 0, id="int-int"),
-        pytest.param([signal.SIGINT, signal.SIGTERM], 0, id="int-term"),
+        pytest.param([signal.SIGTERM], 128 + signal.SIGTERM, False, id="term"),
+        pytest.param([signal.SIGHUP], 128 + signal.SIGHUP, False, id="hup"),
+        pytest.param([signal.SIGTERM], 128 + signal.SIGTERM, True, id="nohup-term"),
+        pytest.param([signal.SIGINT, signal.SIGINT], 0, False, id="int-int"),
+        pytest.param([signal.SIGINT, signal.SIGTERM], 0, False, id="int-term"),
+        pytest.param([signal.SIGINT, signal.SIGHUP], 0, False, id="int-hup"),
         pytest.param(
-            [signal.SIGTERM, signal.SIGINT], 128 + signal.SIGTERM, id="term-int"
+            [signal.SIGTERM, signal.SIGINT], 128 + signal.SIGTERM, False, id="term-int"
+        ),
+        pytest.param(
+            [signal.SIGTERM, signal.SIGHUP], 128 + signal.SIGTERM, False, id="term-hup"
+        ),
+        pytest.param(
+            [signal.SIGHUP, signal.SIGTERM], 128 + signal.SIGHUP, False, id="hup-term"
         ),
     ],
 )
-def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
+def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code, nohup):
     """Stopping mid-export deletes the partial file and ffmpeg, also when asked twice."""
     real_ffmpeg = shutil.which("ffmpeg")
     tone = write_wav(tmp_path / "tone.wav", np.full(16_000, 0.2), 8_000)
@@ -130,7 +139,6 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
         ],
         check=True,
     )
-    partial = tmp_path / ".clip.synced.partial.mp4"
     final = tmp_path / "clip.synced.mp4"
     pid_file = tmp_path / "encoder.pid"
     stopping = tmp_path / "encoder.stopping"
@@ -141,7 +149,7 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
         '  case "$arg" in\n'
-        "    *.partial.*)\n"
+        "    *.partial-*)\n"
         "      trap '' INT\n"
         f"""      trap ': > "{stopping}"; sleep 1; exit 255' TERM\n"""
         "      sleep 0.3\n"
@@ -167,11 +175,16 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
             "0",
         ],
         env=env,
+        preexec_fn=ignore_hangup if nohup else None,
         start_new_session=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
+
+    def partials() -> list[Path]:
+        return list(tmp_path.glob(".clip.synced.partial-*.mp4"))
+
     try:
         url = ""
         log = ""
@@ -202,13 +215,17 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
         )
         status = conn.getresponse().status
         assert status == 200, log
-        _wait(partial.exists, 10, f"export never wrote a partial file\n{log}")
+        _wait(partials, 10, f"export never wrote a partial file\n{log}")
+        if nohup:
+            os.kill(proc.pid, signal.SIGHUP)
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.5)
         os.kill(proc.pid, signals[0])
         for repeat in signals[1:]:
             _wait(stopping.exists, 10, "ffmpeg was never asked to stop")
             os.kill(proc.pid, repeat)
         assert proc.wait(timeout=10) == code
-        assert not partial.exists()
+        assert not partials()
         assert not final.exists()
         assert not _alive(int(pid_file.read_text()))
     finally:
@@ -220,7 +237,10 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code):
 
 
 def _fake_restore_bin(
-    tmp_path: Path, real_ffmpeg: str, master_action: str, pid_file: Path | None = None
+    tmp_path: Path,
+    real_ffmpeg: str,
+    master_action: str | None,
+    pid_file: Path | None = None,
 ) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -238,6 +258,8 @@ def _fake_restore_bin(
         'cp "$src" "$out_dir/$(basename "$src")"\n'
     )
     df.chmod(0o755)
+    if master_action is None:  # The real ffmpeg will do.
+        return bin_dir
     pid_line = f'      echo $$ > "{pid_file}"\n' if pid_file else ""
     wrapper = bin_dir / "ffmpeg"
     wrapper.write_text(
@@ -257,10 +279,13 @@ def _fake_restore_bin(
     return bin_dir
 
 
-def test_restore_sigterm_during_master_preserves_existing_dst_and_cleans_partial(
-    tmp_path, ffmpeg
+@pytest.mark.parametrize(
+    "stop", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["term", "hup", "int"]
+)
+def test_restore_stopped_during_master_preserves_existing_dst_and_cleans_partial(
+    tmp_path, ffmpeg, stop
 ):
-    """SIGTERM during mastering leaves existing dst intact and removes partials."""
+    """Stopping during mastering leaves existing dst intact and removes partials."""
     real_ffmpeg = shutil.which("ffmpeg")
     assert real_ffmpeg is not None
     src = write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
@@ -294,8 +319,8 @@ def test_restore_sigterm_during_master_preserves_existing_dst_and_cleans_partial
 
         _wait(master_running, 15, "restore never reached staged mastering ffmpeg")
         assert list(tmp_path.glob(".out.partial-*")) != []
-        os.kill(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=10)
+        os.kill(proc.pid, stop)
+        assert proc.wait(timeout=10) == 128 + stop
         assert dst.read_bytes() == b"existing-good-master"
         assert list(tmp_path.glob(".out.partial-*")) == []
         assert list(scratch.glob("av-rescue-*")) == []
@@ -341,3 +366,113 @@ def test_restore_master_failure_preserves_existing_dst_and_cleans_partial(
     assert dst.read_bytes() == b"existing-good-master"
     assert list(tmp_path.glob(".out.partial-*")) == []
     assert list(scratch.glob("av-rescue-*")) == []
+
+
+def _restore(tmp_path: Path, *args: str, **kwargs):
+    """Start restore.py with the stand-in programs from _fake_restore_bin."""
+    write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    path = f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+    return subprocess.Popen(
+        [sys.executable, str(ROOT / "restore" / "restore.py"), str(tmp_path / "in.wav"),
+         "--no-level", *args],
+        env={**os.environ, "PATH": path, "TMPDIR": str(scratch)},
+        start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kwargs,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["term", "hup", "int"])  # fmt: skip
+def test_restore_stops_the_program_that_uv_started(tmp_path, ffmpeg, stop):
+    """uv runs a stage as its own child, which a signal to uv alone may not reach."""
+    bin_dir = _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), "exit 1")
+    pid_file = tmp_path / "stage.pid"
+    (bin_dir / "uv").write_text(
+        f'#!/bin/sh\nsleep 60 &\necho $! > "{pid_file}"\nwait\n'
+    )
+    (bin_dir / "uv").chmod(0o755)
+    proc = _restore(tmp_path, "--wpe")
+    child = 0
+    try:
+        _wait(
+            lambda: pid_file.exists() and pid_file.read_text().strip(),
+            15,
+            "uv never ran",
+        )
+        child = int(pid_file.read_text())
+        os.kill(proc.pid, stop)
+        assert proc.wait(timeout=10) == 128 + stop
+        _wait(lambda: not _alive(child), 5, "the stage is still running")
+        assert list((tmp_path / "scratch").glob("av-rescue-*")) == []
+    finally:
+        _stop(proc)
+        if child and _alive(child):
+            os.kill(child, signal.SIGKILL)
+
+
+def test_restore_reports_a_failed_stage(tmp_path, ffmpeg):
+    bin_dir = _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), "exit 1")
+    (bin_dir / "uv").write_text("#!/bin/sh\nexit 3\n")
+    (bin_dir / "uv").chmod(0o755)
+    output, _ = (proc := _restore(tmp_path, "--wpe")).communicate(timeout=20)
+    assert proc.returncode == 1 and "uv failed (exit 3)" in output
+
+
+def test_nohup_keeps_a_restore_running(tmp_path, ffmpeg):
+    """A program started with nohup must go on when the terminal closes."""
+    pid_file = tmp_path / "master.pid"
+    _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), "exec sleep 60", pid_file)
+    proc = _restore(tmp_path, preexec_fn=ignore_hangup)
+    try:
+        _wait(
+            lambda: pid_file.exists() and pid_file.read_text().strip(),
+            15,
+            "no mastering",
+        )
+        os.kill(proc.pid, signal.SIGHUP)
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
+        os.kill(proc.pid, signal.SIGTERM)
+        assert proc.wait(timeout=10) == 128 + signal.SIGTERM
+    finally:
+        _stop(proc)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [(None, 0o640), (0o664, 0o664)], ids=["new", "replaced"]
+)
+def test_restore_output_is_as_readable_as_any_other_file(
+    tmp_path, ffmpeg, before, after
+):
+    _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), None)
+    dst = tmp_path / "out.wav"
+    if before is not None:
+        dst.write_bytes(b"old")
+        dst.chmod(before)
+    proc = _restore(tmp_path, "-o", str(dst), preexec_fn=lambda: os.umask(0o027))
+    output, _ = proc.communicate(timeout=20)
+    assert proc.returncode == 0, output
+    assert dst.stat().st_mode & 0o777 == after
+
+
+@pytest.mark.parametrize("suffix", [".mp3", ".flac", ".m4a", ".xyz"])
+def test_restore_refuses_an_output_format_before_the_work(tmp_path, ffmpeg, suffix):
+    bin_dir = _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), None)
+    (bin_dir / "deep-filter").write_text(
+        f'#!/bin/sh\necho ran > "{tmp_path}/ran"\nexit 1\n'
+    )
+    dst = tmp_path / f"out{suffix}"
+    output, _ = (proc := _restore(tmp_path, "-o", str(dst))).communicate(timeout=20)
+    assert proc.returncode == 1
+    assert suffix in output and ".wav" in output
+    assert not dst.exists() and not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize("name", ["out.WAV", "out.mka", "out"])
+def test_restore_still_writes_every_format_that_worked(tmp_path, ffmpeg, name):
+    _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), None)
+    output, _ = (proc := _restore(tmp_path, "-o", str(tmp_path / name))).communicate(
+        timeout=20
+    )
+    assert proc.returncode == 0, output
+    assert (tmp_path / name).stat().st_size > 1000

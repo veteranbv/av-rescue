@@ -23,10 +23,13 @@ and ffprobe.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
+import glob
 import json
 import math
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -108,6 +111,12 @@ MIN_DRIFT_S = 0.02
 MAX_RATE_ERROR = 0.10
 MIN_ANCHOR_GAP_S = 1.0
 MAX_BODY = 64 * 1024
+
+# Besides Ctrl+C: a stop request, and the terminal closing, which Windows does
+# not have.
+STOP_SIGNALS = [signal.SIGTERM]
+if hasattr(signal, "SIGHUP"):
+    STOP_SIGNALS.append(signal.SIGHUP)
 
 
 class ApiError(Exception):
@@ -525,10 +534,26 @@ def last_lines(log: IO[bytes], count: int = 12) -> str:
     return "\n".join(log.read().decode(errors="replace").strip().splitlines()[-count:])
 
 
+def remove_abandoned(out: Path, sources: list[Path]) -> None:
+    """Delete partial files of this export that a crash left behind.
+
+    A running export is stopped once its file stands still for this long.
+    Any doubt about a file, such as a source that cannot be read, keeps it.
+    """
+    ours = f".{glob.escape(out.stem)}.partial-{'[0-9a-f]' * 8}{out.suffix}"
+    for path in out.parent.glob(ours):
+        with contextlib.suppress(OSError):
+            if time.time() - path.stat().st_mtime > EXPORT_STALL_SECONDS and not any(
+                path.samefile(source) for source in sources
+            ):
+                path.unlink()
+
+
 class ExportJob:
     """One ffmpeg export at a time, with progress for the page to poll."""
 
-    def __init__(self) -> None:
+    def __init__(self, sources: list[Path] | None = None) -> None:
+        self._sources = sources or []  # never deleted, whatever their name
         self._lock = threading.Lock()
         self._status: dict = {"state": "idle"}
         self._proc: subprocess.Popen | None = None
@@ -565,7 +590,10 @@ class ExportJob:
             return dict(self._status)
 
     def start(self, cmd: list[str], out: Path, duration: float) -> None:
-        partial = out.with_name(f".{out.stem}.partial{out.suffix}")
+        # Another server may be exporting this video too.
+        partial = out.with_name(
+            f".{out.stem}.partial-{secrets.token_hex(4)}{out.suffix}"
+        )
         with self._lock:
             if self._cancelled:
                 raise ApiError(
@@ -617,6 +645,7 @@ class ExportJob:
         # Write beside the target and rename on success, so a failed export
         # never leaves a truncated file where a good one used to be.
         try:
+            remove_abandoned(out, self._sources)
             self._ffmpeg(
                 [
                     *cmd[:-1],
@@ -812,7 +841,7 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
 class App:
     def __init__(self, media: list[Media]):
         self.media = {m.id: m for m in media}
-        self.export = ExportJob()
+        self.export = ExportJob([m.path for m in media])
         self._envelopes: dict[str, np.ndarray] = {}
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._locks_guard = threading.Lock()
@@ -993,6 +1022,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def ignore_stop_signals() -> None:
+    """A second signal must not interrupt the cleanup after the first."""
+    for sig in (signal.SIGINT, *STOP_SIGNALS):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 def serve(app: App, port: int, open_browser: bool) -> None:
     handler = type("BoundHandler", (Handler,), {"app": app})
     try:
@@ -1011,9 +1046,7 @@ def serve(app: App, port: int, open_browser: bool) -> None:
         except KeyboardInterrupt:
             pass
         finally:
-            # A second Ctrl+C or SIGTERM must not interrupt the cleanup.
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            ignore_stop_signals()
             app.export.cancel()
 
 
@@ -1043,12 +1076,13 @@ def main() -> None:
     serve(App(media), args.port, not args.no_browser)
 
 
-def _handle_sigterm(signum: int, _frame: object) -> None:
-    # Ignore repeat SIGTERM while finally blocks stop ffmpeg and remove partials.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def _handle_stop(signum: int, _frame: object) -> None:
+    ignore_stop_signals()
     sys.exit(128 + signum)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, _handle_sigterm)
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # nohup ignores SIGHUP
+            signal.signal(sig, _handle_stop)
     main()
