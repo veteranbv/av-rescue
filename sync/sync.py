@@ -45,7 +45,7 @@ from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import IO
+from typing import IO, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
@@ -130,6 +130,12 @@ SEGMENT_GUARD_S = 0.2
 SEGMENT_PSR = 6.0
 OUTLIER_S = 0.03
 MIN_DRIFT_S = 0.02
+# Even a clear match can be wrong, see find_doubt. In made-up recordings, the second
+# best place was at most 0.7 times as good as the right one. For a part that fits
+# somewhere by chance, it was at least 0.6 times as good as the best.
+REPEAT_RATIO = 0.75
+PART_RATIO = 0.5
+MIN_GAP_S = 0.1
 
 # Sanity bound on the audio/video speed ratio. Clock drift is well under 0.1%;
 # 10% still admits PAL speed-up (4%) while rejecting misplaced sync points.
@@ -485,8 +491,8 @@ def segment_lag(
     )
 
 
-def overall_lag(v: np.ndarray, a: np.ndarray) -> tuple[float, float]:
-    """(lag, sharpness) where the whole of v fits best."""
+def overall_lag(v: np.ndarray, a: np.ndarray) -> tuple[float, float, float]:
+    """(lag, sharpness, second best / best) where the whole of v fits best."""
     size = 1 << (len(v) + len(a) - 2).bit_length()
     corr = np.fft.irfft(np.fft.rfft(a, size) * np.conj(np.fft.rfft(v, size)), size)
     lags = np.arange(-(len(v) - 1), len(a))
@@ -500,7 +506,9 @@ def overall_lag(v: np.ndarray, a: np.ndarray) -> tuple[float, float]:
     lags, c = lags[usable], corr[lags[usable] % size]
     i = int(np.argmax(c))
     guard = round(PEAK_GUARD_S * ENV_RATE)
-    return float(lags[i] + peak_offset(c, i)), sharpness(c, i, guard)
+    others = np.concatenate([c[: max(0, i - guard)], c[i + guard + 1 :]])
+    second = float(others.max() / c[i]) if len(others) and c[i] > 0 else 0.0
+    return float(lags[i] + peak_offset(c, i)), sharpness(c, i, guard), second
 
 
 def common_line(t: np.ndarray, k: np.ndarray, limit: float) -> np.ndarray:
@@ -515,13 +523,16 @@ def common_line(t: np.ndarray, k: np.ndarray, limit: float) -> np.ndarray:
     return best
 
 
-def lag_line(
-    v: np.ndarray, a: np.ndarray, lag: float
-) -> tuple[float, float, float, float] | None:
-    """(first frame, last frame, slope, intercept) of the lag across the overlap.
+class LagLine(NamedTuple):
+    """The lag at video frame t is slope * t + intercept."""
 
-    None if fewer than three segments agree on a line.
-    """
+    slope: float
+    intercept: float
+    segments: list[tuple[int, int]]  # those that agree, as video frames
+
+
+def lag_line(v: np.ndarray, a: np.ndarray, lag: float) -> LagLine | None:
+    """Fit a line to the lag across the overlap, if three segments agree on one."""
     start = max(0, -round(lag))
     span = min(len(v), len(a) - round(lag)) - start
     count = max(
@@ -552,9 +563,49 @@ def lag_line(
     keep = common_line(t, k, OUTLIER_S * ENV_RATE)
     if keep.sum() < 3:
         return None
-    t, k = t[keep], k[keep]
-    slope, intercept = np.polyfit(t, k, 1)
-    return float(t[0]), float(t[-1]), float(slope), float(intercept)
+    slope, intercept = np.polyfit(t[keep], k[keep], 1)
+    on_line = [s for s, agrees in zip(sorted(found), keep) if agrees]
+    return LagLine(
+        float(slope), float(intercept), [(edges[s], edges[s + 1]) for s in on_line]
+    )
+
+
+def find_doubt(v: np.ndarray, a: np.ndarray, line: LagLine) -> dict | None:
+    """Why a clear match may still be wrong for all or part of the video.
+
+    The same sound can be in the audio twice. And a part of the video can fit at
+    another lag, because one device was paused or lost sound.
+    """
+    on_line = np.zeros(len(v), bool)
+    for start, stop in line.segments:
+        on_line[start:stop] = True
+    # Undo the drift, which would smear the peaks.
+    t = np.arange(round(len(v) * (1 + line.slope)))
+    at = np.minimum(np.round(t / (1 + line.slope)).astype(int), len(v) - 1)
+    _, _, second = overall_lag(np.where(on_line, v, 0)[at], a)
+    if second >= REPEAT_RATIO:
+        return {"kind": "repeats"}
+    lag, found, second = overall_lag(np.where(on_line, 0, v)[at], a)
+    shift = lag - line.intercept
+    clear = found >= CONFIDENT_PSR and second < PART_RATIO
+    if not clear or abs(shift) < MIN_GAP_S * ENV_RATE:
+        return None
+
+    def fit(k: float) -> np.ndarray:
+        """How well each frame of the video fits at lag k."""
+        i = np.arange(len(at)) + round(k)
+        return np.where((i >= 0) & (i < len(a)), v[at] * a[i % len(a)], 0)
+
+    # The part where the other lag fits better than the line.
+    gain = np.cumsum(fit(lag) - fit(line.intercept))
+    stop = int(np.argmax(gain - np.minimum.accumulate(gain)))
+    start = int(np.argmin(gain[: stop + 1]))
+    return {
+        "kind": "gap",
+        "from": float(at[start]) / ENV_RATE,
+        "to": float(at[stop]) / ENV_RATE,
+        "shift": shift / ENV_RATE,
+    }
 
 
 def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
@@ -563,7 +614,7 @@ def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
     Lag k means audio frame t + k sounds at video frame t.
     """
     v, a = onsets(v_db), onsets(a_db)
-    lag, confidence = overall_lag(v, a)
+    lag, confidence, _ = overall_lag(v, a)
     line = lag_line(v, a, lag)
     if confidence < CONFIDENT_PSR:
         # Over a long recording, drift can smear the match until it drowns. A short
@@ -573,24 +624,30 @@ def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
         starts = range(0, len(v) - size, max(size, len(v) // PIECES))
         pieces = [(*overall_lag(v[at : at + size], a), at) for at in starts]
         if pieces:
-            piece_lag, piece_confidence, at = max(pieces, key=lambda p: p[1])
+            piece_lag, piece_confidence, _, at = max(pieces, key=lambda p: p[1])
             piece_line = lag_line(v, a, piece_lag - at)
             if piece_line:
                 confidence, line = piece_confidence, piece_line
 
-    middle = (max(0, -lag) + min(len(v), len(a) - lag)) / 2
-    first, last, slope, intercept = line or (middle, middle, 0.0, lag)
+    if line is None:
+        line = LagLine(
+            0.0, lag, [(max(0, round(-lag)), min(len(v), round(len(a) - lag)))]
+        )
+    slope, intercept, segments = line
+    first, last = sum(segments[0]) / 2, sum(segments[-1]) / 2
     if abs(slope * (last - first)) >= MIN_DRIFT_S * ENV_RATE:
         drift, times = slope, [first, last]
     else:
         drift, times = 0.0, [(first + last) / 2]
     anchors = [(t, t + slope * t + intercept) for t in times]
 
+    doubt = find_doubt(v, a, line) if confidence >= CONFIDENT_PSR else None
     return {
         "anchors": [{"video": x / ENV_RATE, "audio": y / ENV_RATE} for x, y in anchors],
         "confidence": round(confidence, 1),
-        "confident": confidence >= CONFIDENT_PSR,
+        "confident": confidence >= CONFIDENT_PSR and doubt is None,
         "driftPpm": round(drift * 1e6, 1),
+        "doubt": doubt,
     }
 
 

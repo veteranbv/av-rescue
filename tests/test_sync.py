@@ -133,12 +133,15 @@ def test_estimate_is_not_bent_by_a_part_that_is_out_of_place(sync, minutes, part
     assert point["audio"] == pytest.approx(point["video"], abs=0.003)
 
 
-def test_estimate_finds_a_clip_that_is_too_short_for_segments(sync):
-    _, recorder = long_talk(sync, 0.2, 1, 0, seed=6)
-    result = sync.estimate(recorder[20_000:24_500], recorder)
+@pytest.mark.parametrize(("started", "stopped"), [(200, 245), (-80, 40)])
+def test_estimate_finds_a_clip_that_is_too_short_for_segments(sync, started, stopped):
+    """Its times are those of the recorder, which starts at 0."""
+    _, talk = long_talk(sync, 0.2, 1, 0, seed=6)
+    clip = talk[8_000 + started * 100 : 8_000 + stopped * 100]
+    result = sync.estimate(clip, talk[8_000:])
     (point,) = result["anchors"]
-    assert 0 < point["video"] < 45
-    assert point["audio"] - point["video"] == pytest.approx(200, abs=0.003)
+    assert max(0, started) < point["audio"] < stopped
+    assert point["audio"] - point["video"] == pytest.approx(started, abs=0.003)
     assert result["confident"]
 
 
@@ -146,7 +149,89 @@ def test_estimate_is_not_confident_about_two_different_talks(sync):
     """One piece of this camera track fits the recorder by chance, with a score of 8.6."""
     camera, _ = long_talk(sync, 0.5, 1, 50, seed=10)
     _, recorder = long_talk(sync, 0.5, 1, 50, seed=1010)
-    assert not sync.estimate(camera, recorder)["confident"]
+    result = sync.estimate(camera, recorder)
+    assert not result["confident"]
+    assert result["doubt"] is None  # the score says enough
+
+
+def with_noise(track, power):
+    noise = power * np.random.default_rng(1).uniform(0.8, 1.2, len(track))
+    return (10 * np.log10(10 ** (track / 10) + noise)).astype(np.float32)
+
+
+def without(track, *parts):
+    """The track without these parts, given in minutes."""
+    keep = np.ones(len(track), bool)
+    for start, stop in parts:
+        keep[round(start * 6000) : round(stop * 6000)] = False
+    return track[keep]
+
+
+@pytest.mark.parametrize(
+    ("hours", "ppm", "camera_lacks", "recorder_lacks", "off", "shift"),
+    [
+        # The recorder was paused for 6 seconds, and stopped 10 minutes too early.
+        (0.5, 0, [], [(9, 9.1), (20, 30)], (0, 9), 6),
+        # The camera was paused for 3 minutes, and the recorder started late.
+        (0.5, 0, [(22, 25)], [(0, 10)], (22, 27), 180),
+        # The recorder lost half a second, and its clock is fast.
+        (3, 300, [], [(120, 120 + 0.5 / 60)], (120, 180), -0.5),
+    ],
+)
+def test_estimate_tells_which_part_does_not_fit(
+    sync, hours, ppm, camera_lacks, recorder_lacks, off, shift
+):
+    camera, recorder = long_talk(sync, hours, 1 + ppm / 1e6, 0, seed=6)
+    result = sync.estimate(
+        without(camera, *camera_lacks), without(recorder, *recorder_lacks)
+    )
+    assert not result["confident"]
+    assert result["driftPpm"] == pytest.approx(ppm, abs=2)
+    assert result["doubt"] == {
+        "kind": "gap",
+        "from": pytest.approx(off[0] * 60, abs=10),
+        "to": pytest.approx(off[1] * 60, abs=10),
+        "shift": pytest.approx(shift, abs=0.02),
+    }
+
+
+def test_estimate_tells_which_part_in_the_middle_does_not_fit(sync):
+    camera, recorder = long_talk(sync, 0.5, 1, 0, seed=6)
+    camera[60_000:84_000] = camera[59_000:83_000]
+    doubt = sync.estimate(camera, recorder)["doubt"]
+    assert (doubt["from"], doubt["to"]) == pytest.approx((600, 840), abs=10)
+    assert doubt["shift"] == pytest.approx(-10, abs=0.02)
+
+
+def test_estimate_does_not_mind_a_tiny_gap(sync):
+    camera, recorder = long_talk(sync, 0.5, 1, 0, seed=6)
+    result = sync.estimate(camera, without(recorder, (20, 20 + 0.09 / 60)))
+    assert result["confident"]
+
+
+@pytest.mark.parametrize("seconds", [45, 600])
+@pytest.mark.parametrize("order", [1, -1])
+def test_estimate_is_not_confident_about_a_sound_that_is_there_twice(
+    sync, seconds, order
+):
+    camera, recorder = long_talk(sync, 0.5, 1, 0, seed=6)
+    part = slice(30_000, 30_000 + seconds * sync.ENV_RATE)
+    # The first or the last one is a little clearer.
+    copy = with_noise(recorder[part], 3e-5)
+    recorder = np.concatenate([recorder, copy][::order])
+    result = sync.estimate(camera[part], recorder)
+    assert result["confidence"] >= sync.CONFIDENT_PSR
+    assert result["doubt"] == {"kind": "repeats"}
+    assert not result["confident"]
+
+
+def test_estimate_trusts_a_short_clip_in_loud_noise(sync):
+    """Its second best place is 0.62 times as good as the right one."""
+    camera, recorder = long_talk(sync, 0.5, 1, 0, seed=6)
+    result = sync.estimate(with_noise(camera[80_000:84_500], 2), recorder)
+    (point,) = result["anchors"]
+    assert point["audio"] - point["video"] == pytest.approx(800, abs=0.02)
+    assert result["confident"]
 
 
 def test_common_line_ignores_the_points_that_others_do_not_agree_with(sync):
