@@ -613,9 +613,7 @@ function renderCoverage() {
     if (vd - last > 0.05) gaps.push(`The last ${span(vd - last)} of video will be silent.`);
   }
   setMsg($("coverage"), gaps.join(" "), gaps.length ? "warn" : "");
-  const name = S.video.name.replace(/\.[^.]+$/, "");
-  const ext = /\.(mp4|m4v|mov|mkv|webm)$/i.exec(S.video.name)?.[0].toLowerCase() || ".mkv";
-  $("exportName").textContent = `→ ${name}.synced${ext}, next to the video`;
+  $("exportName").textContent = `→ ${S.video.exportName}, next to the video`;
 }
 function render() { renderText(); renderPoints(); renderCoverage(); drawOverview(); drawDetail(); }
 

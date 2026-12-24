@@ -85,9 +85,11 @@ INDEXED = {
     ("flac", "flac"): ".mp4",
     ("ogg", "opus"): ".mp4",
 }
-# These containers do not store when to show each picture. Other containers need
-# that, so ffmpeg has to work it out.
-NO_PICTURE_TIMES = {".avi", ".mpeg", ".mpg", ".vob"}
+# The same by codec only, for sound that needs a copy for another reason.
+SOUND_COPIES = {codec: suffix for (_, codec), suffix in INDEXED.items()}
+# These containers, as ffprobe calls them, do not store when to show each picture.
+# Other containers need that, so ffmpeg has to work it out.
+NO_PICTURE_TIMES = {"avi", "mpeg", "mpegvideo"}
 # Containers that take a copied video stream plus AAC (or Opus for WebM). Any
 # other input container is exported as Matroska, which accepts every codec.
 EXPORT_CONTAINERS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
@@ -165,7 +167,8 @@ class Media:
     duration: float  # inf when the file does not store it
     sample_rate: int | None  # None when the file has no audio stream
     start: float = 0.0  # the file's own time at its first picture or sound
-    kind: tuple[str, str] = ("", "")  # container and audio codec, not from the name
+    # Container and codec, not from the name. The codec is the picture's if it has one.
+    kind: tuple[str, str] = ("", "")
     tracks: int = 0  # of a recorder, if there are more than two, see mix_tracks
     played: Path | None = None  # copy for the page, see play_from_zero
     warning: str = ""
@@ -178,6 +181,7 @@ class Media:
             "kind": "video" if self.is_video else "audio",
             "hasAudio": self.sample_rate is not None,
             "warning": self.warning,
+            "exportName": export_path(self).name if self.is_video else "",
         }
 
 
@@ -198,14 +202,16 @@ def parse_probe(
     if not isinstance(raw_streams, list):
         raw_streams = []
     streams = [s for s in raw_streams if isinstance(s, dict)]
-    is_video = any(
-        s.get("codec_type") == "video"
+    pictures = [
+        s
+        for s in streams
+        if s.get("codec_type") == "video"
         and not (
             isinstance(s.get("disposition"), dict)
             and s["disposition"].get("attached_pic")
         )
-        for s in streams
-    )
+    ]
+    is_video = bool(pictures)
     sample_rate: int | None = None
     codec = None
     tracks = 0
@@ -247,6 +253,8 @@ def parse_probe(
         start = 0.0
     if not math.isfinite(start):
         start = 0.0
+    if is_video:
+        codec = pictures[0].get("codec_name")
     kind = str(fmt.get("format_name")), str(codec)
     return is_video, duration, sample_rate, start, kind, tracks
 
@@ -326,9 +334,30 @@ def mix_tracks(count: int) -> list[str]:
     ]
 
 
-def picture_times(path: Path) -> list[str]:
+def picture_times(item: Media) -> list[str]:
     """ffmpeg input options for copying the video stream of this file."""
-    return ["-fflags", "+genpts"] if path.suffix.lower() in NO_PICTURE_TIMES else []
+    return ["-fflags", "+genpts"] if item.kind[0] in NO_PICTURE_TIMES else []
+
+
+def copy_suffix(item: Media) -> str:
+    """The container for a copy of this file: its own, unless the name is wrong.
+
+    Browsers record WebM or Matroska, but pages save that under any name, .mp3 and
+    .mp4 included. They also say .webm for H.264, which WebM does not take.
+    """
+    suffix = item.path.suffix.lower()
+    container, codec = item.kind
+    if not item.is_video:
+        return SOUND_COPIES.get(codec, suffix)
+    takes = {
+        ".m4v": codec in {"h264", "mpeg4"},
+        ".mkv": True,
+        ".mp4": codec != "vp8",
+        ".webm": codec in {"av1", "vp8", "vp9"},
+    }
+    if takes.get(suffix, container != "matroska,webm"):
+        return suffix
+    return ".mp4" if takes[".mp4"] else ".webm"
 
 
 def play_from_zero(item: Media, folder: Path) -> Media | None:
@@ -358,18 +387,18 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
         reason = f"{item.name} has {item.tracks} tracks"
         result = "the page may not play all of them"
     print(f"{reason}: making a temporary copy for the page", flush=True)
-    suffix = indexed or item.path.suffix.lower()
+    suffix = copy_suffix(item)
     codec = ["-c", "copy"]
     if mix:
         suffix, codec = ".mp4", ["-af", ",".join(mix), "-c:a", "flac"]
-    known = suffix in MEDIA_TYPES
-    if not known:
+    copyable = suffix in MEDIA_TYPES
+    if not copyable:
         suffix = ".mp4" if item.is_video else ".m4a"
     copy = folder / f"{item.id}{suffix}"
     streams = ["-map", "0:v:0"] if item.is_video else []
     if item.sample_rate is not None:
         streams += ["-map", "0:a:0"]
-    cmd = ["ffmpeg", *picture_times(item.path), "-i", str(item.path)]
+    cmd = ["ffmpeg", *picture_times(item), "-i", str(item.path)]
     cmd += [*streams, *codec, str(copy)]
 
     problem = ""
@@ -395,15 +424,16 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
             ):
                 return replace(item, played=copy, duration=info[1])
             problem = (done.stderr.strip().splitlines() or ["the copy is unusable"])[-1]
+            copyable = False
     except OSError as e:
         problem = str(e)
     with contextlib.suppress(OSError):
         copy.unlink(missing_ok=True)
 
-    # The user can make the same copy elsewhere. A container that the page has
-    # no type for is converted instead, because copying is what may have failed.
+    # The user can make the same copy elsewhere, unless copying is what failed. Then
+    # the command converts. So it does for a container that the page has no type for.
     by_hand = ["ffmpeg", "-i", str(item.path), *streams]
-    if known:
+    if copyable or mix:
         by_hand += codec
     by_hand.append(str(item.path.with_name(f"{item.path.stem}.from-zero{suffix}")))
     warning = f"{reason}, so {result}."
@@ -736,7 +766,7 @@ def linear_map(anchors: list[dict]) -> tuple[float, float]:
 
 
 def export_path(video: Media) -> Path:
-    suffix = video.path.suffix.lower()
+    suffix = copy_suffix(video)
     suffix = suffix if suffix in EXPORT_CONTAINERS else ".mkv"
     return video.path.with_name(f"{video.path.stem}.synced{suffix}")
 
@@ -783,7 +813,7 @@ def export_command(
         "-hide_banner",
         "-nostdin",
         "-y",
-        *picture_times(video.path),
+        *picture_times(video),
         "-i",
         str(video.path),
         "-i",
