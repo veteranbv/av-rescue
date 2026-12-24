@@ -71,6 +71,12 @@ MEDIA_TYPES = {
     ".aiff": "audio/aiff",
     ".caf": "audio/x-caf",
 }
+# Folders are searched for these too. Most browsers cannot play them, so a copy
+# for the page is an .mp4 or .m4a.
+OTHER_MEDIA = {".3gp", ".flv", ".m2ts", ".mpeg", ".mpg", ".mts", ".vob", ".wma", ".wmv"}
+# These containers do not store when to show each picture. Other containers need
+# that, so ffmpeg has to work it out.
+NO_PICTURE_TIMES = {".avi", ".mpeg", ".mpg", ".vob"}
 # Containers that take a copied video stream plus AAC (or Opus for WebM). Any
 # other input container is exported as Matroska, which accepts every codec.
 EXPORT_CONTAINERS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
@@ -137,10 +143,10 @@ class Media:
     path: Path
     name: str
     is_video: bool
-    duration: float
+    duration: float  # inf when the file does not store it
     sample_rate: int | None  # None when the file has no audio stream
     start: float = 0.0  # the file's own time at its first picture or sound
-    played: Path | None = None  # copy for the page, when start is not near 0
+    played: Path | None = None  # copy for the page, see play_from_zero
     warning: str = ""
 
     def public(self) -> dict:
@@ -194,15 +200,18 @@ def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
             sample_rate = parsed
             break
     fmt = info.get("format")
-    raw_duration = fmt.get("duration") if isinstance(fmt, dict) else None
-    if isinstance(raw_duration, bool) or raw_duration is None or raw_duration == "":
+    if not isinstance(fmt, dict) or not (is_video or sample_rate):
         return None
-    try:
-        duration = float(raw_duration)
-    except (TypeError, ValueError):  # "N/A" for some live-style containers
-        return None
-    if not math.isfinite(duration) or duration < 1 or not (is_video or sample_rate):
-        return None
+    raw_duration = fmt.get("duration")
+    if raw_duration is None:  # a browser recording, or one cut short by a crash
+        duration = math.inf
+    else:
+        try:
+            duration = float(raw_duration)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(raw_duration, bool) or not 1 <= duration < math.inf:
+            return None
     try:
         start = float(fmt.get("start_time") or 0)
     except (TypeError, ValueError):  # not every container has one
@@ -243,7 +252,7 @@ def discover(inputs: list[Path]) -> list[Media]:
                 for p in item.iterdir()
                 if p.is_file()
                 and not p.name.startswith(".")
-                and p.suffix.lower() in MEDIA_TYPES
+                and p.suffix.lower() in MEDIA_TYPES.keys() | OTHER_MEDIA
             )
         elif item.is_file():
             files.append(item)
@@ -256,7 +265,7 @@ def discover(inputs: list[Path]) -> list[Media]:
     for path in files:
         info = probe(path)
         if info is None:
-            print(f"skipping {path.name}: not a readable audio or video file")
+            print(f"skipping {path.name}: no readable picture or sound of 1 s or more")
             continue
         name = (
             path.name
@@ -267,18 +276,27 @@ def discover(inputs: list[Path]) -> list[Media]:
     return media
 
 
-def play_from_zero(item: Media, folder: Path) -> Media:
-    """Give the page a copy that starts at 0, if the file itself does not.
+def picture_times(path: Path) -> list[str]:
+    """ffmpeg input options for copying the video stream of this file."""
+    return ["-fflags", "+genpts"] if path.suffix.lower() in NO_PICTURE_TIMES else []
+
+
+def play_from_zero(item: Media, folder: Path) -> Media | None:
+    """Give the page a copy that starts at 0 and has a length, if the file does not.
 
     Only the page uses the copy. The export and the analysis read the original.
+    The result is None if that leaves the length unknown.
     """
-    if abs(item.start) <= MAX_START_S:
+    has_length = math.isfinite(item.duration)
+    if has_length and abs(item.start) <= MAX_START_S:
         return item
-    print(
-        f"{item.name} starts at {item.start:.2f} s, not 0: "
-        "making a temporary copy for the page",
-        flush=True,
-    )
+    if has_length:
+        reason = f"{item.name} starts at {item.start:.2f} s, not 0"
+        result = "the page can show it that far off from the export"
+    else:
+        reason = f"{item.name} does not say how long it is"
+        result = "it is left out"
+    print(f"{reason}: making a temporary copy for the page", flush=True)
     suffix = item.path.suffix.lower()
     known = suffix in MEDIA_TYPES
     if not known:
@@ -287,7 +305,8 @@ def play_from_zero(item: Media, folder: Path) -> Media:
     streams = ["-map", "0:v:0"] if item.is_video else []
     if item.sample_rate is not None:
         streams += ["-map", "0:a:0"]
-    cmd = ["ffmpeg", "-i", str(item.path), *streams, "-c", "copy", str(copy)]
+    cmd = ["ffmpeg", *picture_times(item.path), "-i", str(item.path)]
+    cmd += [*streams, "-c", "copy", str(copy)]
 
     problem = ""
     try:
@@ -296,19 +315,22 @@ def play_from_zero(item: Media, folder: Path) -> Media:
             problem = f"not enough free disk space in {folder.parent}"
         else:
             quiet = ["-hide_banner", "-nostdin", "-v", "error"]
-            result = subprocess.run(
+            done = subprocess.run(
                 [cmd[0], *quiet, *cmd[1:]],
                 check=False,
                 capture_output=True,
                 text=True,
                 errors="replace",
             )
-            info = None if result.returncode else probe(copy)
-            if info and info[0] == item.is_video and abs(info[3]) <= MAX_START_S:
+            info = None if done.returncode else probe(copy)
+            if (
+                info
+                and info[0] == item.is_video
+                and math.isfinite(info[1])
+                and abs(info[3]) <= MAX_START_S
+            ):
                 return replace(item, played=copy, duration=info[1])
-            problem = (result.stderr.strip().splitlines() or ["the copy is unusable"])[
-                -1
-            ]
+            problem = (done.stderr.strip().splitlines() or ["the copy is unusable"])[-1]
     except OSError as e:
         problem = str(e)
     with contextlib.suppress(OSError):
@@ -320,16 +342,15 @@ def play_from_zero(item: Media, folder: Path) -> Media:
     if known:
         by_hand += ["-c", "copy"]
     by_hand.append(str(item.path.with_name(f"{item.path.stem}.from-zero{suffix}")))
-    warning = (
-        f"{item.name} starts at {item.start:.2f} s, not 0, so the page can show it "
-        "that far off from the export."
-    )
+    warning = f"{reason}, so {result}."
     print(
         f"warning: {warning}\n"
         f"  The temporary copy failed: {problem}\n"
         f"  Make a copy yourself and use that one:\n  {shlex.join(by_hand)}",
         flush=True,
     )
+    if not has_length:
+        return None
     return replace(item, warning=warning + " The terminal shows how to fix it.")
 
 
@@ -378,7 +399,12 @@ def envelope(path: Path) -> np.ndarray:
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 f"could not decode {path.name}: {message}",
             )
-    return (10 * np.log10(np.concatenate(power) + 1e-12)).astype(np.float32)
+    frames = np.concatenate([np.empty(0), *power])
+    if not len(frames):
+        raise ApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, f"the audio track of {path.name} is empty"
+        )
+    return (10 * np.log10(frames + 1e-12)).astype(np.float32)
 
 
 def display_envelope(db: np.ndarray) -> bytes:
@@ -582,15 +608,12 @@ def export_command(
         # ffmpeg's other coders, its default included, can loop forever on
         # speech between stretches of digital silence.
         codec = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
-    # AVI does not store when to show a picture. Matroska needs that for video
-    # with B-frames, so ffmpeg has to work it out.
-    no_times = ["-fflags", "+genpts"] if video.path.suffix.lower() == ".avi" else []
     cmd = [
         "ffmpeg",
         "-hide_banner",
         "-nostdin",
         "-y",
-        *no_times,
+        *picture_times(video.path),
         "-i",
         str(video.path),
         "-i",
@@ -1141,6 +1164,13 @@ def serve(app: App, port: int, open_browser: bool) -> None:
             app.export.cancel()
 
 
+def need_pair(media: list[Media]) -> None:
+    if not any(
+        v.is_video and any(a is not v and a.sample_rate for a in media) for v in media
+    ):
+        sys.exit("error: need a video and at least one other file with audio")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1160,15 +1190,14 @@ def main() -> None:
             f"error: missing {', '.join(missing)} (https://ffmpeg.org/download.html)"
         )
     media = discover(args.media)
-    if not any(
-        v.is_video and any(a is not v and a.sample_rate for a in media) for v in media
-    ):
-        sys.exit("error: need a video and at least one other file with audio")
+    need_pair(media)
     with tempfile.TemporaryDirectory(
         prefix="av-sync-", ignore_cleanup_errors=True
     ) as folder:
         try:
-            media = [play_from_zero(m, Path(folder)) for m in media]
+            played = [play_from_zero(m, Path(folder)) for m in media]
+            media = [m for m in played if m]
+            need_pair(media)
             serve(App(media), args.port, not args.no_browser)
         except KeyboardInterrupt:
             sys.exit(128 + signal.SIGINT)

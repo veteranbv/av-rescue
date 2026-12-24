@@ -21,7 +21,7 @@ Both run entirely on your machine.
 uv run sync/sync.py screen-recording.mp4 meeting.wav
 ```
 
-Give it files or folders. Every video is offered as the picture, and every other file with audio as the sound. If you have a few versions of the audio (raw, cleaned, cleaned harder), pass them all and switch between them in the page.
+Give it files or folders. In a folder it picks the usual media files by their extension; name any other file yourself. Every video is offered as the picture, and every other file with audio as the sound. If you have a few versions of the audio (raw, cleaned, cleaned harder), pass them all and switch between them in the page.
 
 The page shows both tracks as loudness lanes. If the video has scratch audio, press **Auto-sync**. Otherwise:
 
@@ -93,7 +93,7 @@ These are the details that cost real time, kept here so they do not cost yours.
 
 - **DeepFilterNet delays its output by 30 ms** unless you pass `-D` (`--compensate-delay`). The restore chain does. Auto-sync caught this on the original meeting: the cleaned track was 30 ms late against the raw one.
 - **DeepFilterNet's suppression depends on input level.** A quiet 30-second clip at -52 LUFS came out silent, speech and all. Across quiet and loud stretches of that meeting, -30 LUFS input kept the most speech for the noise removed, so the chain sets that level first. On a full hour the difference is small; on short or quiet files it is the difference between speech and silence.
-- **Browsers and ffmpeg can disagree on where a file starts.** After a cut without re-encoding, a file's own times can begin at, say, 1.5 s. A browser shows those times, while ffmpeg counts from the first picture or sound, so an alignment made by eye came out 1.5 s off. If a file starts more than 50 ms from 0, sync makes a temporary copy that starts at 0 and plays that in the page. The copy needs as much free disk space as the file and is deleted when sync stops.
+- **Browsers and ffmpeg can disagree on where a file starts.** After a cut without re-encoding, a file's own times can begin at, say, 1.5 s. A browser shows those times, while ffmpeg counts from the first picture or sound, so an alignment made by eye came out 1.5 s off. If a file starts more than 50 ms from 0, sync makes a temporary copy that starts at 0 and plays that in the page. The copy needs as much free disk space as the file and is deleted when sync stops. A recording that does not store its length, such as one made in a browser or cut short by a crash, gets a copy too.
 - **Screen recordings often start their audio a little after the picture.** A plain decode drops that gap and shifts everything by it. Both tools decode with `aresample=async=1:first_pts=0`, which pads the gap so audio time 0 is the file's time 0.
 - **ffmpeg's `alimiter` adds 5 ms of latency** unless you set `latency=1`.
 - **Fast loudness normalization pumps the room back up.** That meeting's loudness ranged from -48 to -32 LUFS across stretches. One-pass `loudnorm` to -16 LUFS applied up to 32 dB of moving gain and made it sound like a louder version of the original. Slow leveling followed by a fixed gain does not.
@@ -107,7 +107,7 @@ The sync server listens on 127.0.0.1 only and refuses requests whose Host or Ori
 ## Development
 
 ```bash
-uv run --no-project --with pytest --with numpy --with hypothesis pytest
+uv run --no-project --with pytest --with numpy --with hypothesis --with pyyaml pytest
 uvx ruff check . && uvx ruff format --check .
 ```
 

@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -221,22 +222,33 @@ def test_export_end_to_end(sync, ffmpeg, tmp_path, rate, offset):
         assert point["audio"] == pytest.approx(point["video"], abs=0.005)
 
 
+def picture_times(path: Path) -> list[float]:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v",
+         "-show_entries", "packet=pts_time", "-of", "json", str(path)],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    return sorted(float(p["pts_time"]) for p in json.loads(probe.stdout)["packets"])
+
+
 @pytest.mark.parametrize("b_frames", [0, 2])
-@pytest.mark.parametrize("name", ["clip.avi", "CLIP.AVI"])
-def test_export_of_avi_keeps_every_picture_in_place(
+@pytest.mark.parametrize("name", ["clip.avi", "CLIP.AVI", "clip.mpg"])
+def test_a_file_without_picture_times_keeps_every_picture_in_place(
     sync, ffmpeg, tmp_path, name, b_frames
 ):
-    """AVI stores no display times, which video with B-frames cannot do without."""
+    """AVI and MPEG files do not store when to show each picture."""
     clip = tmp_path / name
+    codec = "mpeg2video" if name == "clip.mpg" else "mpeg4"
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x48:r=25:d=4",
-         "-c:v", "mpeg4", "-bf", str(b_frames), str(clip)],
+         "-c:v", codec, "-bf", str(b_frames), str(clip)],
         check=True,
     )  # fmt: skip
     tone = write_wav(
         tmp_path / "tone.wav", np.full(ANALYSIS_RATE * 4, 0.3), ANALYSIS_RATE
     )
     [video, audio] = sync.discover([clip, tone])
+    video = sync.play_from_zero(video, tmp_path)
     out = sync.export_path(video)
     done = subprocess.run(
         sync.export_command(video, audio, [{"video": 0, "audio": 0}], out),
@@ -245,16 +257,37 @@ def test_export_of_avi_keeps_every_picture_in_place(
         text=True,
     )
     assert done.returncode == 0, done.stderr[-2000:]
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v",
-         "-show_entries", "packet=pts_time", "-of", "json", str(out)],
-        check=True, capture_output=True, text=True,
+    # MPEG files start late, so the page plays a copy.
+    assert (video.played is None) == (name != "clip.mpg")
+    for file in filter(None, [out, video.played]):
+        shown = picture_times(file)
+        assert len(shown) == 100
+        # ffmpeg starts video with B-frames one picture late.
+        assert shown[0] == pytest.approx(0, abs=0.041)
+        assert np.diff(shown) == pytest.approx(0.04, abs=0.0015)
+
+
+def test_an_empty_audio_track_is_named(sync, ffmpeg, tmp_path):
+    clip = tmp_path / "clip.mov"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=3",
+         "-f", "lavfi", "-i", "sine=r=8000:d=0.005", "-c:v", "mpeg4",
+         "-c:a", "pcm_s16le", str(clip)],
+        check=True,
     )  # fmt: skip
-    shown = sorted(float(p["pts_time"]) for p in json.loads(probe.stdout)["packets"])
-    assert len(shown) == 100
-    # ffmpeg starts video with B-frames one picture late.
-    assert shown[0] == pytest.approx(0, abs=0.041)
-    assert np.diff(shown) == pytest.approx(0.04, abs=0.0015)
+    with pytest.raises(
+        sync.ApiError, match="audio track of clip.mov is empty"
+    ) as error:
+        sync.envelope(clip)
+    assert error.value.status == 422
+
+
+def test_a_folder_offers_camera_and_recorder_files(sync, tmp_path, monkeypatch):
+    offered = ["a.MTS", "b.m2ts", "c.mpg", "d.3gp", "e.wma", "f.wmv", "g.flv", "h.mp4"]
+    for name in [*offered, "notes.txt", ".hidden.mp4"]:
+        (tmp_path / name).touch()
+    monkeypatch.setattr(sync, "probe", lambda path: (True, 3.0, 48_000, 0.0))
+    assert [m.name for m in sync.discover([tmp_path])] == offered
 
 
 def test_envelope_keeps_late_audio_in_place(sync, ffmpeg, tmp_path):
@@ -350,6 +383,84 @@ def test_a_failed_copy_leaves_nothing_and_says_what_to_do(
     assert reason in said
     assert f"-c copy {tmp_path / 'late.from-zero.mp4'}" in said
     assert cause == "folder" or list(folder.iterdir()) == []
+
+
+# --- files that do not store their length ------------------------------------------------
+
+
+def endless_clip(tmp_path: Path, suffix: str, start: float = 0) -> Path:
+    """Three seconds in a file written like a browser recording: no length in it."""
+    clip = tmp_path / f"endless{suffix}"
+    codecs = {
+        ".webm": ["-c:v", "libvpx", "-c:a", "libopus", "-f", "webm"],
+        ".mkv": ["-c:v", "mpeg4", "-c:a", "aac", "-f", "matroska"],
+    }
+    with clip.open("wb") as file:  # ffmpeg cannot go back to add the length
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=3",
+             "-f", "lavfi", "-i", "sine=r=48000:d=3", *codecs[suffix],
+             "-output_ts_offset", str(start), "pipe:1"],
+            check=True, stdout=file,
+        )  # fmt: skip
+    return clip
+
+
+@pytest.mark.parametrize("start", [0, 1.5])
+@pytest.mark.parametrize("suffix", [".webm", ".mkv"])
+def test_a_file_without_a_length_is_played_from_a_copy_that_has_one(
+    sync, ffmpeg, tmp_path, capsys, suffix, start
+):
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    [endless] = sync.discover([endless_clip(tmp_path, suffix, start)])
+    assert endless.duration == float("inf")
+
+    item = sync.play_from_zero(endless, folder)
+    assert (
+        "endless" + suffix + " does not say how long it is" in capsys.readouterr().out
+    )
+    has_picture, duration, rate, begins = sync.probe(item.played)
+    assert (has_picture, rate) == (True, 48_000)
+    assert begins == pytest.approx(0, abs=0.03)
+    assert item.duration == duration == pytest.approx(3, abs=0.1)
+    assert (item.path, item.warning) == (endless.path, "")
+
+    out = sync.export_path(item)
+    tone = write_wav(tmp_path / "t.wav", np.full(ANALYSIS_RATE * 4, 0.3), ANALYSIS_RATE)
+    [audio] = sync.discover([tone])
+    subprocess.run(
+        sync.export_command(item, audio, [{"video": 0, "audio": 0}], out), check=True
+    )
+    assert sync.probe(out)[1] == pytest.approx(3, abs=0.1)
+
+
+@pytest.mark.parametrize("cause", ["disk", "still endless"])
+def test_a_file_whose_length_stays_unknown_is_left_out(
+    sync, ffmpeg, tmp_path, monkeypatch, capsys, cause
+):
+    clip = endless_clip(tmp_path, ".webm")
+    tone = write_wav(tmp_path / "t.wav", np.full(ANALYSIS_RATE * 4, 0.3), ANALYSIS_RATE)
+    if cause == "disk":
+        full = sync.shutil.disk_usage(tmp_path)._replace(free=0)
+        monkeypatch.setattr(sync.shutil, "disk_usage", lambda path: full)
+        reason = "not enough free disk space"
+    else:
+        tool = tmp_path / "bin" / "ffmpeg"
+        tool.parent.mkdir()
+        tool.write_text(f'#!/bin/sh\nfor last; do :; done; cp "{clip}" "$last"\n')
+        tool.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tool.parent), prepend=os.pathsep)
+        reason = "the copy is unusable"
+    monkeypatch.setattr(sync, "serve", lambda *args: pytest.fail("the page opened"))
+    # main() ends its process. Here that is pytest, whose later tests need signals.
+    monkeypatch.setattr(sync, "ignore_stop_signals", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["sync.py", str(clip), str(tone), "--no-browser"])
+    with pytest.raises(SystemExit, match="need a video and at least one other file"):
+        sync.main()
+    said = capsys.readouterr().out
+    assert "endless.webm does not say how long it is, so it is left out." in said
+    assert reason in said
+    assert f"-c copy {tmp_path / 'endless.from-zero.webm'}" in said
 
 
 def test_an_unknown_container_is_converted_by_hand(
