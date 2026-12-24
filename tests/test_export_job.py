@@ -79,6 +79,22 @@ def test_failed_export_keeps_the_earlier_one(export, proc):
     assert list(out.parent.iterdir()) == [out]
 
 
+def test_export_ends_when_its_partial_name_is_too_long(sync, tmp_path, monkeypatch):
+    """The name of the partial file is longer than that of the export."""
+    out = tmp_path / f"{'a' * 240}.mp4"
+    out.write_bytes(b"earlier export")
+    monkeypatch.setattr(
+        sync.subprocess, "Popen", lambda *args, **kwargs: FakeFfmpeg(returncode=1)
+    )
+    job = sync.ExportJob()
+    for _ in range(2):  # a second export can start
+        job.start(["ffmpeg", str(out)], out, 1.0)
+        job._thread.join(5)
+        assert job.status()["state"] == "error"
+        assert "too long" in job.status()["error"]
+    assert out.read_bytes() == b"earlier export"
+
+
 def test_second_export_is_refused_while_one_runs(sync, export):
     proc = FakeFfmpeg(running=True)
     job, out = export(proc)

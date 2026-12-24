@@ -661,7 +661,8 @@ class ExportJob:
                 duration,
             )
         except Exception as e:  # noqa: BLE001  thread boundary: report anything, or the page waits forever
-            partial.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                partial.unlink(missing_ok=True)
             with self._lock:
                 self._proc = None
                 self._partial = None
@@ -946,7 +947,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/export":
             anchors = parse_anchors(body.get("anchors"))
             out = export_path(video)
-            if out in {video.path, audio.path}:
+            # One file can go by several names: other case on a Mac, a hard link.
+            if out in {video.path, audio.path} or any(
+                out.exists() and path.exists() and out.samefile(path)
+                for path in (video.path, audio.path)
+            ):
                 raise ApiError(HTTPStatus.CONFLICT, f"{out.name} is one of the sources")
             cmd = export_command(video, audio, anchors, out)
             self.app.export.start(cmd, out, video.duration)
