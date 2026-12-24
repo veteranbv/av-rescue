@@ -35,9 +35,9 @@ Your sync points are saved next to the video (`talk.mp4` gets `talk.mp4.av-sync.
 
 ### How Auto-sync works
 
-Both tracks are reduced to a 100 Hz speech-band loudness envelope. The rises in loudness (syllable onsets) are what two different microphones agree on, even when one is a laptop mic across the room. Cross-correlating those onsets over the whole overlap gives the offset. The tool then re-measures the offset in up to eight segments across the recording and fits a line through them. A slope means the two devices' clocks run at slightly different speeds, which is normal and adds up over an hour.
+Both tracks are reduced to a 100 Hz speech-band loudness envelope. The rises in loudness (syllable onsets) are what two different microphones agree on, even when one is a laptop mic across the room. Cross-correlating those onsets over the whole overlap gives the offset. The tool then re-measures the offset in segments of at most two minutes across the recording and fits a line through them. A slope means the two devices' clocks run at slightly different speeds, which is normal and adds up over an hour. Over several hours it can add up to seconds, so the tool starts at the segment that matches best and follows the offset from there to both ends. Drift can also blur the match over the whole overlap. If that match is unclear, the tool looks for a two-minute piece that stands out, and trusts it only if segments across the recording agree.
 
-The tests in `tests/` require offsets within 3 ms and drift within 20 ppm on synthetic speech. On a 10-minute clip built from a real meeting, with the scratch track degraded to sound like a laptop mic, it found a 21-minute offset within 1 ms of the true value.
+The tests in `tests/` require offsets within 3 ms and drift within 20 ppm on synthetic speech, and an error of at most 10 ms anywhere in made-up talks of up to five hours. On a 10-minute clip built from a real meeting, with the scratch track degraded to sound like a laptop mic, it found a 21-minute offset within 1 ms of the true value.
 
 The confidence score is a peak-to-sidelobe ratio. 8 or more means the match is unambiguous. Below that, check by ear.
 
