@@ -1,7 +1,9 @@
 import http.client
 import json
+import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -135,6 +137,18 @@ def test_export_delays_late_audio_and_corrects_drift(sync):
     )
 
 
+@pytest.mark.parametrize("name", ["talk.mp4", "talk.mov", "talk.mkv"])
+def test_export_picks_the_aac_coder_that_finishes(sync, name):
+    """ffmpeg's other AAC coders can loop forever on speech between digital silence."""
+    video = media(sync, f"/v/{name}", True, 120, None)
+    audio = media(sync, "/a/rec.wav", False, 600, 16_000)
+    cmd = sync.export_command(
+        video, audio, [{"video": 0, "audio": 0}], sync.export_path(video)
+    )
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-aac_coder") + 1] == "fast"
+
+
 def test_export_container_choice(sync):
     for name, expected in [
         ("a.mov", "a.synced.mov"),
@@ -191,8 +205,12 @@ def test_export_end_to_end(sync, ffmpeg, tmp_path, rate, offset):
     audio = sync.Media("a", recorder, recorder.name, *sync.probe(recorder))
     anchors = [{"video": v, "audio": rate * v + offset} for v in (10, 190)]
     out = tmp_path / "out.mp4"
+    # The time limit turns an encoder that never finishes into a failure.
     subprocess.run(
-        sync.export_command(video, audio, anchors, out), check=True, capture_output=True
+        sync.export_command(video, audio, anchors, out),
+        check=True,
+        capture_output=True,
+        timeout=60,
     )
 
     result = sync.estimate(sync.envelope(clip), sync.envelope(out))
@@ -457,6 +475,112 @@ def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch
     assert out.read_bytes() == b"previous-good-export"
     assert not partial.exists()
     assert job.status()["state"] == "error"
+
+
+def run_export(sync, tmp_path, script: str) -> tuple[dict, Path]:
+    """Run an export job with a shell script as ffmpeg. "$out" is its output file."""
+    fake = tmp_path / "ffmpeg"
+    fake.write_text("#!/bin/sh\nfor out; do :; done\n" + script)
+    fake.chmod(0o755)
+    out = tmp_path / "clip.synced.mp4"
+    out.write_bytes(b"previous-good-export")
+    job = sync.ExportJob()
+    job.start([str(fake), str(out)], out, 10.0)
+    try:
+        deadline = time.monotonic() + 15
+        while job.status()["state"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return job.status(), out
+    finally:
+        job.cancel()
+
+
+def test_stuck_export_is_stopped(sync, tmp_path, monkeypatch):
+    """ffmpeg keeps reporting the same position when its encoder is stuck."""
+    monkeypatch.setattr(sync, "EXPORT_STALL_SECONDS", 0.4)
+    status, out = run_export(
+        sync,
+        tmp_path,
+        f'echo $$ > "{tmp_path}/pid"\necho start > "$out"\n'
+        "while :; do echo out_time_us=600000; sleep 0.05; done\n",
+    )
+    assert status["state"] == "error"
+    assert "no progress" in status["error"]
+    assert out.read_bytes() == b"previous-good-export"
+    assert not (tmp_path / ".clip.synced.partial.mp4").exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        pytest.param('echo more >> "$out"', id="file-grows"),
+        pytest.param("echo out_time_us=${i}00000", id="position-moves"),
+    ],
+)
+def test_slow_export_is_left_alone(sync, tmp_path, monkeypatch, step):
+    """Either sign of life is enough, for longer than the limit."""
+    monkeypatch.setattr(sync, "EXPORT_STALL_SECONDS", 0.6)
+    status, out = run_export(
+        sync,
+        tmp_path,
+        'echo new > "$out"\n'
+        f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do {step}; sleep 0.1; done\n",
+    )
+    assert status["state"] == "done"
+    assert out.read_bytes().startswith(b"new")
+
+
+def test_finished_export_reports_what_ffmpeg_complained_about(sync, tmp_path):
+    status, out = run_export(
+        sync, tmp_path, 'echo new > "$out"\necho "invalid residual" >&2\n'
+    )
+    assert status["state"] == "done"
+    assert status["warning"] == "invalid residual"
+    assert out.read_bytes() == b"new\n"
+
+
+def test_long_ffmpeg_log_is_cut_to_its_end(sync, tmp_path):
+    status, _ = run_export(
+        sync,
+        tmp_path,
+        'echo new > "$out"\nseq -f "bad frame %.0f" 1 20000 >&2\n',
+    )
+    lines = status["warning"].splitlines()
+    assert len(lines) == 12 and lines[-1] == "bad frame 20000"
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_damaged_audio_is_not_exported_silently(sync, ffmpeg, tmp_path, damaged):
+    """ffmpeg skips what it cannot decode, pads the gap and still exits 0."""
+    clip, recording = tmp_path / "clip.mp4", tmp_path / "rec.flac"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=20",
+         "-c:v", "mpeg4", str(clip)],
+        check=True,
+    )  # fmt: skip
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=20", str(recording)],
+        check=True,
+    )
+    if damaged:
+        data = bytearray(recording.read_bytes())
+        third = len(data) // 3
+        data[third : 2 * third] = np.random.default_rng(1).bytes(third)
+        recording.write_bytes(data)
+    video = sync.Media("v", clip, clip.name, *sync.probe(clip))
+    audio = sync.Media("a", recording, recording.name, *sync.probe(recording))
+    out = sync.export_path(video)
+    job = sync.ExportJob()
+    job.start(
+        sync.export_command(video, audio, [{"video": 0, "audio": 0}], out),
+        out,
+        video.duration,
+    )
+    job._thread.join(timeout=60)
+    assert job.status()["state"] == "done"
+    assert bool(job.status().get("warning")) is damaged
 
 
 def test_write_state_cleans_temp_file_on_replace_error(sync, tmp_path, monkeypatch):

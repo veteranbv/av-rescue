@@ -29,7 +29,7 @@ The page shows both tracks as loudness lanes. If the video has scratch audio, pr
 2. Click or drag the audio lane until you hear the same moment, then **Lock these together**.
 3. Press Play and watch the lips. Slide with the buttons or the arrow keys (10 ms, or 100 ms with Shift), or drag the audio in the close-up.
 4. For a long recording, jump near the end and check again. If it has drifted, add a **second sync point** there and slide until it matches. The first point stays put.
-5. **Export video.** The picture is copied untouched and the new audio goes in as AAC (Opus for WebM). The result lands next to the video as `NAME.synced.mp4`.
+5. **Export video.** The picture is copied untouched and the new audio goes in as AAC (Opus for WebM). The result lands next to the video as `NAME.synced.mp4`. If ffmpeg could not read part of the audio, the page says so: that part is silent in the export.
 
 Your sync points are saved next to the video (`talk.mp4` gets `talk.mp4.av-sync.json`), so you can close the page and pick up later. The page also shows the ffmpeg command, so you can rerun or adapt it yourself.
 

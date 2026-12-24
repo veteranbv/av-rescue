@@ -740,7 +740,9 @@ async function followExport(start) {
       await new Promise((r) => setTimeout(r, 400));
       st = await api("/api/export");
     }
-    if (st.state === "done") setMsg($("exportMsg"), `Saved ${st.output}`, "ok");
+    if (st.state === "done" && st.warning) setMsg($("exportMsg"), `Saved ${st.output}, but ffmpeg reported `
+      + `problems. Damaged audio is replaced by silence, so listen to the result. ${st.warning}`, "warn");
+    else if (st.state === "done") setMsg($("exportMsg"), `Saved ${st.output}`, "ok");
     else setMsg($("exportMsg"), "Export failed: " + (st.error || "unknown error"), "err");
   } catch (e) {
     setMsg($("exportMsg"), "Export failed: " + e.message, "err");
