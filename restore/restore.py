@@ -150,6 +150,7 @@ def measure(path: Path) -> tuple[float, float]:
         check=True,
         capture_output=True,
         text=True,
+        errors="replace",  # ffmpeg prints the file's tags as they are
     ).stderr
     return parse_loudnorm(stderr)
 
@@ -287,6 +288,13 @@ def main() -> None:
         fail("output would overwrite the input")
     if not dst.parent.is_dir():
         fail(f"output directory not found: {dst.parent}")
+    if dst.is_dir():
+        fail(f"output is a folder: {dst}")
+    try:
+        with tempfile.TemporaryFile(dir=dst.parent):
+            pass
+    except OSError as e:
+        fail(f"cannot write to {dst.parent}: {e.strerror}")
 
     needed = ["ffmpeg", "ffprobe"] + (["uv"] if args.wpe or args.sidon else [])
     missing = [tool for tool in needed if not shutil.which(tool)]
