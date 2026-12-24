@@ -73,6 +73,7 @@ jobs:
                 ;;
               .github/workflows/ci.yml)
                 workflows=true
+                code=true
                 formal_models=true
                 ;;
               .agents/skills/verify-av-rescue-formal/*)
@@ -81,7 +82,7 @@ jobs:
               tests/*)
                 code=true
                 ;;
-              .github/ci-requirements.*)
+              .github/ci-requirements.*|.github/scripts/*)
                 workflows=true
                 code=true
                 ;;
