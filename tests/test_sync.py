@@ -221,6 +221,42 @@ def test_export_end_to_end(sync, ffmpeg, tmp_path, rate, offset):
         assert point["audio"] == pytest.approx(point["video"], abs=0.005)
 
 
+@pytest.mark.parametrize("b_frames", [0, 2])
+@pytest.mark.parametrize("name", ["clip.avi", "CLIP.AVI"])
+def test_export_of_avi_keeps_every_picture_in_place(
+    sync, ffmpeg, tmp_path, name, b_frames
+):
+    """AVI stores no display times, which video with B-frames cannot do without."""
+    clip = tmp_path / name
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x48:r=25:d=4",
+         "-c:v", "mpeg4", "-bf", str(b_frames), str(clip)],
+        check=True,
+    )  # fmt: skip
+    tone = write_wav(
+        tmp_path / "tone.wav", np.full(ANALYSIS_RATE * 4, 0.3), ANALYSIS_RATE
+    )
+    [video, audio] = sync.discover([clip, tone])
+    out = sync.export_path(video)
+    done = subprocess.run(
+        sync.export_command(video, audio, [{"video": 0, "audio": 0}], out),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v",
+         "-show_entries", "packet=pts_time", "-of", "json", str(out)],
+        check=True, capture_output=True, text=True,
+    )  # fmt: skip
+    shown = sorted(float(p["pts_time"]) for p in json.loads(probe.stdout)["packets"])
+    assert len(shown) == 100
+    # ffmpeg starts video with B-frames one picture late.
+    assert shown[0] == pytest.approx(0, abs=0.041)
+    assert np.diff(shown) == pytest.approx(0.04, abs=0.0015)
+
+
 def test_envelope_keeps_late_audio_in_place(sync, ffmpeg, tmp_path):
     """Audio that starts after the picture is padded, not pulled to time 0."""
     tone = write_wav(
