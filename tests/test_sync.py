@@ -59,6 +59,104 @@ def test_estimate_measures_drift(sync):
         )
 
 
+def long_talk(sync, hours, rate, offset, seed, quiet=(0, 0)):
+    """Envelopes of a talk that a camera (video time) and a recorder both heard.
+
+    Built without samples, because hours of them would make the tests slow.
+    """
+    rng = np.random.default_rng(seed)
+    count = round(hours * 3600 / 0.5)
+    length = rng.uniform(0.08, 0.35, count)
+    pause = np.where(
+        rng.random(count) < 0.04,
+        rng.uniform(1, 6, count),
+        rng.uniform(0.05, 0.6, count),
+    )
+    start = np.cumsum(pause + length) - length
+    power = rng.uniform(0.2, 1, count) ** 2
+    power[(start > quiet[0]) & (start < quiet[1])] = 0
+
+    def heard(clock, noise):
+        ms = np.zeros(round(hours * 3_600_000) + 1)
+        for edge, sign in ((start, 1), (start + length, -1)):
+            at = np.round(clock(edge) * 1000).clip(0, len(ms) - 1).astype(int)
+            np.add.at(ms, at, sign * power)
+        frames = np.cumsum(ms)[:-1].reshape(-1, 1000 // sync.ENV_RATE).mean(axis=1)
+        frames = frames.clip(0) + noise * rng.uniform(0.8, 1.2, len(frames))
+        return (10 * np.log10(frames)).astype(np.float32)
+
+    return heard(lambda t: (t - offset) / rate, 0.01), heard(lambda t: t, 1e-5)
+
+
+@pytest.mark.parametrize(
+    ("hours", "ppm", "seed", "quiet"),
+    [
+        (2, 200, 10, (0, 0)),  # the overall match is clear, but fits only one part
+        (5, -200, 5, (0, 0)),  # the overall match drowns
+        (3, 400, 9, (3600, 7200)),  # a long break, in which the clocks drift on
+    ],
+)
+def test_estimate_follows_drift_through_a_long_recording(sync, hours, ppm, seed, quiet):
+    """The drift adds up to 1.4 s, 3.6 s, and 4.3 s.
+
+    The part to start from is late in the recording of seed 5, and early in seed 9's.
+    """
+    rate = 1 + ppm / 1e6
+    camera, recorder = long_talk(sync, hours, rate, 50, seed, quiet)
+    result = sync.estimate(camera, recorder)
+    assert result["confident"]
+    assert result["driftPpm"] == pytest.approx(ppm, abs=2)
+    speed, offset = sync.linear_map(result["anchors"])
+    for second in (0, hours * 1800, hours * 3600):
+        assert speed * second + offset == pytest.approx(rate * second + 50, abs=0.01)
+    # The sync points are where the drift shows most.
+    first, last = result["anchors"]
+    assert first["video"] < 120 and last["video"] > hours * 3600 - 180
+
+
+@pytest.mark.parametrize(
+    ("minutes", "part"),
+    [
+        (3, (1, 2)),  # one minute per segment: no three of them agree
+        (20, (16, 20)),
+    ],
+)
+def test_estimate_is_not_bent_by_a_part_that_is_out_of_place(sync, minutes, part):
+    """One second is missing from the recorder before that part."""
+    _, recorder = long_talk(sync, minutes / 60, 1, 0, seed=6)
+    start, stop = part[0] * 6000, part[1] * 6000
+    camera = recorder.copy()
+    camera[start:stop] = recorder[start - 100 : stop - 100]
+    result = sync.estimate(camera, recorder)
+    (point,) = result["anchors"]
+    assert 0 < point["video"] < minutes * 60
+    assert point["audio"] == pytest.approx(point["video"], abs=0.003)
+
+
+def test_estimate_finds_a_clip_that_is_too_short_for_segments(sync):
+    _, recorder = long_talk(sync, 0.2, 1, 0, seed=6)
+    result = sync.estimate(recorder[20_000:24_500], recorder)
+    (point,) = result["anchors"]
+    assert 0 < point["video"] < 45
+    assert point["audio"] - point["video"] == pytest.approx(200, abs=0.003)
+    assert result["confident"]
+
+
+def test_estimate_is_not_confident_about_two_different_talks(sync):
+    """One piece of this camera track fits the recorder by chance, with a score of 8.6."""
+    camera, _ = long_talk(sync, 0.5, 1, 50, seed=10)
+    _, recorder = long_talk(sync, 0.5, 1, 50, seed=1010)
+    assert not sync.estimate(camera, recorder)["confident"]
+
+
+def test_common_line_ignores_the_points_that_others_do_not_agree_with(sync):
+    t = np.arange(20.0) * 100
+    k = 7 + 0.02 * t + np.resize([0.5, -0.5, 0.2], 20)
+    wrong = [0, 3, 4, 5, 11, 12, 18, 19]
+    k[wrong] += [90, 60, 61, 59, -40, -45, 30, 35]
+    assert np.flatnonzero(~sync.common_line(t, k, 3)).tolist() == wrong
+
+
 def test_estimate_rejects_silence(sync):
     silent = np.full(10_000, -120, np.float32)
     with pytest.raises(sync.ApiError):

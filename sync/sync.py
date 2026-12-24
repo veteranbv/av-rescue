@@ -121,8 +121,10 @@ ENV_RANGE_DB = 60
 MIN_OVERLAP_S = 30
 PEAK_GUARD_S = 1.0
 CONFIDENT_PSR = 8.0
-SEGMENTS = 8
+PIECES = 16
+SEGMENTS = 8  # or more, so that none is longer than MAX_SEGMENT_S
 MIN_SEGMENT_S = 60
+MAX_SEGMENT_S = 120  # over a longer one, drift smears the peak
 SEGMENT_SEARCH_S = 2.0
 SEGMENT_GUARD_S = 0.2
 SEGMENT_PSR = 6.0
@@ -483,12 +485,8 @@ def segment_lag(
     )
 
 
-def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
-    """Sync points mapping video time to audio time, from two envelopes.
-
-    Lag k means audio frame t + k sounds at video frame t.
-    """
-    v, a = onsets(v_db), onsets(a_db)
+def overall_lag(v: np.ndarray, a: np.ndarray) -> tuple[float, float]:
+    """(lag, sharpness) where the whole of v fits best."""
     size = 1 << (len(v) + len(a) - 2).bit_length()
     corr = np.fft.irfft(np.fft.rfft(a, size) * np.conj(np.fft.rfft(v, size)), size)
     lags = np.arange(-(len(v) - 1), len(a))
@@ -501,34 +499,92 @@ def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
         )
     lags, c = lags[usable], corr[lags[usable] % size]
     i = int(np.argmax(c))
-    lag = lags[i] + peak_offset(c, i)
-    confidence = sharpness(c, i, round(PEAK_GUARD_S * ENV_RATE))
+    guard = round(PEAK_GUARD_S * ENV_RATE)
+    return float(lags[i] + peak_offset(c, i)), sharpness(c, i, guard)
 
-    start = max(0, -lags[i])
-    span = min(len(v), len(a) - lags[i]) - start
-    count = min(SEGMENTS, span // (MIN_SEGMENT_S * ENV_RATE))
-    points = []
-    for s in range(count):
-        lo = start + s * span // count
-        hi = start + (s + 1) * span // count
-        seg, seg_sharpness = segment_lag(
-            v, a, lo, hi, int(lags[i]), round(SEGMENT_SEARCH_S * ENV_RATE)
-        )
-        if seg_sharpness >= SEGMENT_PSR:
-            points.append(((lo + hi) / 2, seg))
 
-    anchors = [(start + span / 2, start + span / 2 + lag)]
-    drift = 0.0
-    if len(points) >= 3:
-        t, k = np.array(points).T
-        slope, intercept = np.polyfit(t, k, 1)
-        keep = np.abs(k - (slope * t + intercept)) <= OUTLIER_S * ENV_RATE
-        if keep.sum() >= 3:
-            t, k = t[keep], k[keep]
-            slope, intercept = np.polyfit(t, k, 1)
-            if abs(slope * (t[-1] - t[0])) >= MIN_DRIFT_S * ENV_RATE:
-                drift = float(slope)
-                anchors = [(x, x + slope * x + intercept) for x in (t[0], t[-1])]
+def common_line(t: np.ndarray, k: np.ndarray, limit: float) -> np.ndarray:
+    """Which points are within limit of the line that fits the most of them."""
+    best = np.zeros(len(t), bool)
+    for i in range(len(t) - 1):  # try the line through every two points
+        slopes = (k[i + 1 :] - k[i]) / (t[i + 1 :] - t[i])
+        near = np.abs(k - k[i] - slopes[:, None] * (t - t[i])) <= limit
+        most = near[np.argmax(near.sum(axis=1))]
+        if most.sum() > best.sum():
+            best = most
+    return best
+
+
+def lag_line(
+    v: np.ndarray, a: np.ndarray, lag: float
+) -> tuple[float, float, float, float] | None:
+    """(first frame, last frame, slope, intercept) of the lag across the overlap.
+
+    None if fewer than three segments agree on a line.
+    """
+    start = max(0, -round(lag))
+    span = min(len(v), len(a) - round(lag)) - start
+    count = max(
+        1,
+        min(SEGMENTS, span // (MIN_SEGMENT_S * ENV_RATE)),
+        span // (MAX_SEGMENT_S * ENV_RATE),
+    )
+    edges = [start + s * span // count for s in range(count + 1)]
+    radius = round(SEGMENT_SEARCH_S * ENV_RATE)
+
+    def measure(s: int, center: float) -> tuple[float, float]:
+        return segment_lag(v, a, edges[s], edges[s + 1], round(center), radius)
+
+    # Drift can move the lag by seconds over a long recording, so the given lag fits
+    # only one part of it. Start at that part and follow the lag to both ends.
+    clearest = max(range(count), key=lambda s: measure(s, lag)[1])
+    found = {}
+    for way in (range(clearest, count), range(clearest, -1, -1)):
+        center = lag
+        for s in way:
+            seg, seg_sharpness = measure(s, center)
+            if seg_sharpness >= SEGMENT_PSR:
+                found[s] = center = seg
+    if len(found) < 3:
+        return None
+    t = np.array([(edges[s] + edges[s + 1]) / 2 for s in sorted(found)])
+    k = np.array([found[s] for s in sorted(found)])
+    keep = common_line(t, k, OUTLIER_S * ENV_RATE)
+    if keep.sum() < 3:
+        return None
+    t, k = t[keep], k[keep]
+    slope, intercept = np.polyfit(t, k, 1)
+    return float(t[0]), float(t[-1]), float(slope), float(intercept)
+
+
+def estimate(v_db: np.ndarray, a_db: np.ndarray) -> dict:
+    """Sync points mapping video time to audio time, from two envelopes.
+
+    Lag k means audio frame t + k sounds at video frame t.
+    """
+    v, a = onsets(v_db), onsets(a_db)
+    lag, confidence = overall_lag(v, a)
+    line = lag_line(v, a, lag)
+    if confidence < CONFIDENT_PSR:
+        # Over a long recording, drift can smear the match until it drowns. A short
+        # piece still stands out. It can also fit somewhere by chance, so it only
+        # counts if segments across the recording agree with it.
+        size = MAX_SEGMENT_S * ENV_RATE
+        starts = range(0, len(v) - size, max(size, len(v) // PIECES))
+        pieces = [(*overall_lag(v[at : at + size], a), at) for at in starts]
+        if pieces:
+            piece_lag, piece_confidence, at = max(pieces, key=lambda p: p[1])
+            piece_line = lag_line(v, a, piece_lag - at)
+            if piece_line:
+                confidence, line = piece_confidence, piece_line
+
+    middle = (max(0, -lag) + min(len(v), len(a) - lag)) / 2
+    first, last, slope, intercept = line or (middle, middle, 0.0, lag)
+    if abs(slope * (last - first)) >= MIN_DRIFT_S * ENV_RATE:
+        drift, times = slope, [first, last]
+    else:
+        drift, times = 0.0, [(first + last) / 2]
+    anchors = [(t, t + slope * t + intercept) for t in times]
 
     return {
         "anchors": [{"video": x / ENV_RATE, "audio": y / ENV_RATE} for x, y in anchors],
