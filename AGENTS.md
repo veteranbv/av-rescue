@@ -12,7 +12,7 @@ signals only.
 Run before pushing:
 
 ```bash
-uv run --no-project --with pytest --with numpy --with hypothesis pytest
+uv run --no-project --with pytest --with numpy --with hypothesis --with pyyaml pytest
 uvx ruff check . && uvx ruff format --check .
 python3 formal/tla/check_spec_drift.py --repo . --strict --pr-base origin/main --format text
 python3 formal/tla/run_tlc.py --workers 1 --coverage 1 --fail-on-dead-actions

@@ -283,6 +283,10 @@ def test_prop_linear_map_interpolation_and_order_invariance(
 @example(
     payload='{"format": {"duration": "inf"}, "streams": [{"codec_type": "video"}]}'
 )
+@example(payload='{"format": {}, "streams": [{"codec_type": "video"}]}')
+@example(
+    payload='{"format": {"duration": "0.5"}, "streams": [{"codec_type": "video"}]}'
+)
 @example(
     payload='{"format": {"duration": "12.0"}, "streams": [{"codec_type": "audio", "sample_rate": "N/A"}]}'
 )
@@ -304,8 +308,10 @@ def test_prop_parse_probe_contract(sync, payload: str) -> None:
         return
     is_video, duration, sample_rate, start = result
     assert isinstance(is_video, bool)
-    assert isinstance(duration, float)
-    assert math.isfinite(duration) and duration >= 1.0
+    assert isinstance(duration, float) and duration >= 1.0
+    # Only a file that stores no length has none.
+    stored = json.loads(payload)["format"].get("duration")
+    assert math.isinf(duration) == (stored is None)
     assert isinstance(start, float) and math.isfinite(start)
     assert sample_rate is None or (
         isinstance(sample_rate, int)
