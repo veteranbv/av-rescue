@@ -704,6 +704,19 @@ $("addPointBtn").onclick = () => {
   }
 };
 
+// What Auto-sync found, and what to do if it is not sure.
+function matchText(r) {
+  const drift = r.anchors.length > 1 ? ` Clock drift of ${Math.abs(r.driftPpm).toFixed(0)} ppm corrected.` : "";
+  if (r.confident) return `Synced with high confidence (score ${r.confidence}).${drift} Play to check.`;
+  if (r.doubt?.kind === "gap") {
+    return `Only part of the video fits. From about ${clock(r.doubt.from, false)} to ${clock(r.doubt.to, false)} `
+      + `the audio is ${span(r.doubt.shift)} off, probably because a device was paused or lost sound. `
+      + "Cut the video there and sync each part by itself.";
+  }
+  const why = r.doubt ? "it fits in more than one place" : `score ${r.confidence}, reliable is 8+`;
+  return `Best guess only (${why}). Check by ear before exporting.${drift}`;
+}
+
 $("autoBtn").onclick = async () => {
   const btn = $("autoBtn");
   btn.disabled = true; btn.textContent = "Listening…";
@@ -714,11 +727,7 @@ $("autoBtn").onclick = async () => {
     if (token !== S.loadToken) return;  // the user picked other files meanwhile
     setAnchors(r.anchors);
     setMode("locked");
-    const drift = r.anchors.length > 1 ? ` Clock drift of ${Math.abs(r.driftPpm).toFixed(0)} ppm corrected.` : "";
-    setMsg($("syncMsg"), r.confident
-      ? `Synced with high confidence (score ${r.confidence}).${drift} Play to check.`
-      : `Best guess only (score ${r.confidence}, reliable is 8+). Check by ear before exporting.${drift}`,
-      r.confident ? "ok" : "warn");
+    setMsg($("syncMsg"), matchText(r), r.confident ? "ok" : "warn");
   } catch (e) {
     if (token === S.loadToken) setMsg($("syncMsg"), "Auto-sync failed: " + e.message, "err");
   } finally {

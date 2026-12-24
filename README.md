@@ -39,7 +39,9 @@ Both tracks are reduced to a 100 Hz speech-band loudness envelope. The rises in 
 
 The tests in `tests/` require offsets within 3 ms and drift within 20 ppm on synthetic speech, and an error of at most 10 ms anywhere in made-up talks of up to five hours. On a 10-minute clip built from a real meeting, with the scratch track degraded to sound like a laptop mic, it found a 21-minute offset within 1 ms of the true value.
 
-The confidence score is a peak-to-sidelobe ratio. 8 or more means the match is unambiguous. Below that, check by ear.
+The confidence score is a peak-to-sidelobe ratio. 8 or more means the match is clear. Below that, check by ear.
+
+A clear match can still be wrong, so Auto-sync also looks for a second one. If the video fits in more than one place, for example because the same sound was played twice, it tells you to check by ear. If one device was paused or lost sound, a part of the video fits at another offset. Sync points describe a straight line, not a jump, so Auto-sync lines up one part and tells you where the other one begins and ends. Cut the video there and sync each part by itself.
 
 ### Drift correction
 
