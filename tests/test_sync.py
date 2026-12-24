@@ -2,6 +2,7 @@ import dataclasses
 import http.client
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -287,7 +288,7 @@ def test_a_folder_offers_camera_and_recorder_files(sync, tmp_path, monkeypatch):
     offered = ["a.MTS", "b.m2ts", "c.mpg", "d.3gp", "e.wma", "f.wmv", "g.flv", "h.mp4"]
     for name in [*offered, "notes.txt", ".hidden.mp4"]:
         (tmp_path / name).touch()
-    monkeypatch.setattr(sync, "probe", lambda path: (True, 3.0, 48_000, 0.0))
+    monkeypatch.setattr(sync, "probe", lambda path: (True, 3.0, 48_000, 0.0, ("", "")))
     assert [m.name for m in sync.discover([tmp_path])] == offered
 
 
@@ -333,7 +334,7 @@ def test_page_plays_a_late_file_from_zero(sync, ffmpeg, tmp_path, suffix):
 
     item = sync.play_from_zero(late, folder)
     assert item.played.parent == folder
-    has_picture, duration, rate, start = sync.probe(item.played)
+    has_picture, duration, rate, start, _ = sync.probe(item.played)
     assert (has_picture, rate) == (True, 48_000)
     assert start == pytest.approx(0, abs=0.03)
     # Matroska counts the late start as part of the duration.
@@ -343,9 +344,23 @@ def test_page_plays_a_late_file_from_zero(sync, ffmpeg, tmp_path, suffix):
 
 
 @pytest.mark.parametrize("start", [0, 0.04])
-def test_a_file_that_starts_near_zero_is_not_copied(sync, tmp_path, start):
+@pytest.mark.parametrize(
+    ("is_video", "kind"),
+    [
+        (True, ("mov", "aac")),
+        (False, ("wav", "pcm_s16le")),
+        # The copies are for sound files, and Vorbis has no container that suits.
+        (True, ("ogg", "opus")),
+        (False, ("ogg", "vorbis")),
+    ],
+)
+def test_a_file_that_starts_near_zero_is_not_copied(
+    sync, tmp_path, start, is_video, kind
+):
     item = dataclasses.replace(
-        media(sync, str(tmp_path / "talk.mp4"), True, 10, 48_000), start=start
+        media(sync, str(tmp_path / "talk"), is_video, 10, 48_000),
+        start=start,
+        kind=kind,
     )
     assert sync.play_from_zero(item, tmp_path) is item
     assert list(tmp_path.iterdir()) == []
@@ -420,7 +435,7 @@ def test_a_file_without_a_length_is_played_from_a_copy_that_has_one(
     assert (
         "endless" + suffix + " does not say how long it is" in capsys.readouterr().out
     )
-    has_picture, duration, rate, begins = sync.probe(item.played)
+    has_picture, duration, rate, begins, _ = sync.probe(item.played)
     assert (has_picture, rate) == (True, 48_000)
     assert begins == pytest.approx(0, abs=0.03)
     assert item.duration == duration == pytest.approx(3, abs=0.1)
@@ -477,6 +492,85 @@ def test_an_unknown_container_is_converted_by_hand(
     sync.play_from_zero(late, tmp_path)
     said = capsys.readouterr().out
     assert f"-map 0:v:0 -map 0:a:0 {tmp_path / 'late.from-zero.mp4'}" in said
+
+
+# --- files without an index --------------------------------------------------------------
+
+
+def speech_file(tmp_path: Path, name: str, codec: list[str]) -> Path:
+    """30 s of speech whose bitrate follows the sound, as recorders and editors save it."""
+    wav = write_wav(
+        tmp_path / "speech.wav", speech_like(30, ANALYSIS_RATE, seed=7), ANALYSIS_RATE
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(wav), "-ar", "44100", *codec,
+         str(tmp_path / name)],
+        check=True,
+    )  # fmt: skip
+    return tmp_path / name
+
+
+def decoded(path: Path, sync) -> np.ndarray:
+    """The sound as the export reads it."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-af",
+         sync.FROM_ZERO, "-f", "s16le", "-"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return np.frombuffer(raw.stdout, "<i2")
+
+
+@pytest.mark.parametrize(
+    ("name", "codec", "copied_to"),
+    [
+        ("talk.mp3", ["-c:a", "libmp3lame", "-q:a", "2"], ".mov"),
+        # The content decides, not the name.
+        ("raw.m4a", ["-c:a", "aac", "-f", "adts"], ".m4a"),
+        ("talk.flac", ["-c:a", "flac"], ".mp4"),
+        ("talk.opus", ["-ar", "48000", "-c:a", "libopus"], ".mp4"),
+    ],
+)
+def test_a_file_without_an_index_is_played_from_a_copy_that_has_one(
+    sync, ffmpeg, tmp_path, capsys, name, codec, copied_to
+):
+    """After a jump, browsers guess the place in these files and can be far off."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    [talk] = sync.discover([speech_file(tmp_path, name, codec)])
+
+    item = sync.play_from_zero(talk, folder)
+    assert f"{name} has no index: making a temporary copy" in capsys.readouterr().out
+    assert (item.path, item.warning) == (talk.path, "")
+    assert item.played.suffix == copied_to
+    has_picture, duration, rate, start, copied = sync.probe(item.played)
+    assert (has_picture, rate) == (False, talk.sample_rate)
+    assert start == pytest.approx(0, abs=0.03)
+    assert copied[1] == talk.kind[1] and copied not in sync.INDEXED
+    # ffprobe can only estimate the length of the original.
+    assert item.duration == duration == pytest.approx(30, abs=0.1)
+    # The page and the export hear the same sound at the same time.
+    page, export = decoded(item.played, sync), decoded(talk.path, sync)
+    assert len(page) == pytest.approx(len(export), abs=2 * 1152)  # padding at the end
+    shared = min(len(page), len(export))
+    assert np.array_equal(page[:shared], export[:shared])
+
+
+def test_a_failed_copy_of_a_file_without_an_index_is_no_dead_end(
+    sync, ffmpeg, tmp_path, monkeypatch, capsys
+):
+    talk = speech_file(tmp_path, "talk.mp3", ["-c:a", "libmp3lame"])
+    [talk] = sync.discover([talk])
+    full = sync.shutil.disk_usage(tmp_path)._replace(free=0)
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda path: full)
+    item = sync.play_from_zero(talk, tmp_path)
+    assert item.played is None
+    assert "talk.mp3 has no index, so after a jump" in item.public()["warning"]
+    by_hand = tmp_path / "talk.from-zero.mov"
+    command = f"ffmpeg -i {talk.path} -map 0:a:0 -c copy {by_hand}"
+    assert command in capsys.readouterr().out
+    subprocess.run(shlex.split(command), check=True, capture_output=True)
+    [made] = sync.discover([by_hand])
+    assert sync.play_from_zero(made, tmp_path) is made
 
 
 # --- saved state -----------------------------------------------------------------------
