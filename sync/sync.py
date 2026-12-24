@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import webbrowser
 from collections import defaultdict
@@ -41,6 +42,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import IO
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
@@ -70,6 +72,9 @@ MEDIA_TYPES = {
 # other input container is exported as Matroska, which accepts every codec.
 EXPORT_CONTAINERS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 EXPORT_AUDIO_RATE = 48_000
+# An export whose position and file both stand still this long is stuck. It is
+# long because skipping far into a recording on a slow disk shows neither.
+EXPORT_STALL_SECONDS = 600
 # Drift is corrected by resampling, which is sample-accurate (atempo's
 # time-stretching wanders by tens of ms). asetrate only takes whole rates, so
 # the change happens at 384 kHz, where rounding costs at most 1.3 ppm (5 ms
@@ -484,7 +489,9 @@ def export_command(
     if suffix == ".webm":
         codec = ["-c:a", "libopus", "-b:a", "128k"]
     else:
-        codec = ["-c:a", "aac", "-b:a", "192k"]
+        # ffmpeg's other coders, its default included, can loop forever on
+        # speech between stretches of digital silence.
+        codec = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -509,6 +516,13 @@ def export_command(
     if suffix in {".mp4", ".m4v", ".mov"}:
         cmd += ["-movflags", "+faststart"]
     return cmd + [str(out)]
+
+
+def last_lines(log: IO[bytes], count: int = 12) -> str:
+    """The end of a log, which can be huge: a damaged file reports every frame."""
+    size = log.seek(0, os.SEEK_END)
+    log.seek(max(0, size - 64 * 1024))
+    return "\n".join(log.read().decode(errors="replace").strip().splitlines()[-count:])
 
 
 class ExportJob:
@@ -577,6 +591,28 @@ class ExportJob:
         with self._lock:
             self._status.update(changes)
 
+    def _stop_if_stuck(
+        self,
+        proc: subprocess.Popen,
+        partial: Path,
+        ended: threading.Event,
+        stuck: threading.Event,
+    ) -> None:
+        """Kill ffmpeg once neither its position nor its file has moved for too long."""
+        seen, since = None, time.monotonic()
+        while not ended.wait(EXPORT_STALL_SECONDS / 20):
+            try:
+                file = partial.stat()
+                now = (self.status().get("progress"), file.st_size, file.st_mtime_ns)
+            except FileNotFoundError:
+                now = None
+            if now != seen:
+                seen, since = now, time.monotonic()
+            elif time.monotonic() - since >= EXPORT_STALL_SECONDS:
+                stuck.set()
+                proc.kill()
+                return
+
     def _run(self, cmd: list[str], partial: Path, out: Path, duration: float) -> None:
         # Write beside the target and rename on success, so a failed export
         # never leaves a truncated file where a good one used to be.
@@ -616,11 +652,21 @@ class ExportJob:
                 )
                 self._proc = proc
             assert proc.stdout is not None
-            for line in proc.stdout:
-                key, _, value = line.strip().partition("=")
-                if key == "out_time_us" and value.isdigit():
-                    self._update(progress=min(1.0, int(value) / 1e6 / duration))
-            proc.wait()
+            ended, stuck = threading.Event(), threading.Event()
+            threading.Thread(
+                target=self._stop_if_stuck,
+                args=(proc, partial, ended, stuck),
+                daemon=True,
+            ).start()
+            try:
+                for line in proc.stdout:
+                    key, _, value = line.strip().partition("=")
+                    if key == "out_time_us" and value.isdigit():
+                        self._update(progress=min(1.0, int(value) / 1e6 / duration))
+                proc.wait()
+            finally:
+                ended.set()
+            log = last_lines(errors)
             with self._lock:
                 if self._cancelled:
                     partial.unlink(missing_ok=True)
@@ -633,16 +679,18 @@ class ExportJob:
                     self._proc = None
                     self._partial = None
                     self._status.update(state="done", progress=1.0)
+                    if log:
+                        # ffmpeg exits 0 after skipping audio it cannot decode.
+                        self._status["warning"] = log
                     return
                 partial.unlink(missing_ok=True)
                 self._proc = None
                 self._partial = None
-            errors.seek(0)
-            tail = errors.read().decode(errors="replace").strip().splitlines()[-12:]
-            self._update(
-                state="error",
-                error="\n".join(tail) or f"ffmpeg exited {proc.returncode}",
-            )
+            if stuck.is_set():
+                log = (
+                    f"stopped: no progress for {EXPORT_STALL_SECONDS} s\n{log}".strip()
+                )
+            self._update(state="error", error=log or f"ffmpeg exited {proc.returncode}")
 
 
 # --- saved sync points --------------------------------------------------------
