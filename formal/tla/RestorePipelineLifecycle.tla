@@ -46,6 +46,10 @@ TypeOK ==
     /\ dstFile \in {"absent", "previous_good", "corrupt", "final_good"}
     /\ childProc \in {"none", "running", "exited_ok", "exited_err", "killed"}
 
+\* What partial.replace(dst) leaves at dst: only a measured pass is a good output.
+PublishedOutput ==
+    IF partialFile \in {"pass1_ready", "final_ready"} THEN "final_good" ELSE "corrupt"
+
 Init ==
     /\ phase = "init"
     /\ exitKind = "none"
@@ -118,7 +122,7 @@ MasterPass1Done == \* restore/restore.py:353
 \* Pass 1 meets loudness tolerance: atomically publish partial -> dst.
 MeasurePass1Publish == \* restore/restore.py:353-360
     /\ phase = "measure_pass1"
-    /\ dstFile' = "final_good"
+    /\ dstFile' = PublishedOutput
     /\ partialFile' = "absent"
     /\ published' = TRUE
     /\ exitKind' = "ok"
@@ -152,7 +156,7 @@ MasterPass2Done == \* restore/restore.py:353
 \* Pass 2 measurement succeeds: atomically publish partial -> dst.
 MeasurePass2Publish == \* restore/restore.py:353-360
     /\ phase = "measure_pass2"
-    /\ dstFile' = "final_good"
+    /\ dstFile' = PublishedOutput
     /\ partialFile' = "absent"
     /\ published' = TRUE
     /\ exitKind' = "ok"
