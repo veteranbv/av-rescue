@@ -83,12 +83,15 @@ def test_restore_hardlink_output_rejected(restore, tmp_path, monkeypatch):
         restore.main()
 
 
-def test_restore_sigterm_handler_disarms_repeat_sigterm(restore, monkeypatch):
+def test_restore_stop_handler_disarms_every_stop_signal(restore, monkeypatch):
     calls = []
     monkeypatch.setattr(
         restore.signal, "signal", lambda sig, handler: calls.append((sig, handler))
     )
     with pytest.raises(SystemExit) as exc_info:
-        restore._handle_sigterm(restore.signal.SIGTERM, None)
+        restore._handle_stop(restore.signal.SIGTERM, None)
     assert exc_info.value.code == 128 + restore.signal.SIGTERM
-    assert calls == [(restore.signal.SIGTERM, restore.signal.SIG_IGN)]
+    names = ("SIGINT", "SIGTERM", "SIGHUP")
+    assert calls == [
+        (getattr(restore.signal, name), restore.signal.SIG_IGN) for name in names
+    ]
