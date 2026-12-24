@@ -1,3 +1,4 @@
+import dataclasses
 import http.client
 import json
 import os
@@ -352,6 +353,39 @@ def test_bad_content_length_is_400(server):
     conn.putheader("Content-Length", "lots")
     conn.endheaders()
     assert conn.getresponse().status == 400
+
+
+@pytest.mark.parametrize("alias", ["other name", "other case", "none"])
+def test_export_never_replaces_the_sound_source(
+    sync, server, tmp_path, monkeypatch, alias
+):
+    """The export is named v.synced.mp4, and rec.wav is the sound source."""
+    out = tmp_path / "v.synced.mp4"
+    if alias == "other name":
+        out.hardlink_to(tmp_path / "rec.wav")
+    elif alias == "other case":
+        typed = tmp_path / "V.Synced.mp4"
+        (tmp_path / "rec.wav").rename(typed)
+        if not out.exists():
+            pytest.skip("upper and lower case are different files here")
+        monkeypatch.setattr(sync.App, "pair", other_case(sync, typed))
+    started = []
+    monkeypatch.setattr(sync.ExportJob, "start", lambda *args: started.append(args))
+    conn = http.client.HTTPConnection("127.0.0.1", server)
+    body = {"video": "m", "audio": "m1", "anchors": [{"video": 0, "audio": 0}]}
+    conn.request("POST", "/api/export", json.dumps(body))
+    status = conn.getresponse().status
+    assert (status, len(started)) == ((200, 1) if alias == "none" else (409, 0))
+
+
+def other_case(sync, typed):
+    pair = sync.App.pair
+
+    def with_typed_name(*args):
+        video, audio = pair(*args)
+        return video, dataclasses.replace(audio, path=typed)
+
+    return with_typed_name
 
 
 # --- ExportJob and state-file lifecycle regressions --------------------------

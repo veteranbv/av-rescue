@@ -89,7 +89,7 @@ StartExport == \* sync/sync.py:592-616
         >>
 
 \* Worker enters _ffmpeg _lock after cancel() already set _cancelled.
-WorkerSpawnSkipCancelled == \* sync/sync.py:674-678
+WorkerSpawnSkipCancelled == \* sync/sync.py:675-679
     /\ workerState = "started"
     /\ cancelled
     /\ trackedPartial' = FALSE
@@ -102,7 +102,7 @@ WorkerSpawnSkipCancelled == \* sync/sync.py:674-678
         >>
 
 \* Worker checks ~_cancelled, spawns Popen, and stores _proc atomically under _lock.
-WorkerSpawnFfmpeg == \* sync/sync.py:674-682
+WorkerSpawnFfmpeg == \* sync/sync.py:675-683
     /\ workerState = "started"
     /\ ~cancelled
     /\ procState' = "running"
@@ -115,7 +115,7 @@ WorkerSpawnFfmpeg == \* sync/sync.py:674-682
         >>
 
 \* Popen fails (for example OSError) and _run exception boundary cleans up.
-WorkerSpawnError == \* sync/sync.py:663-668
+WorkerSpawnError == \* sync/sync.py:663-669
     /\ workerState = "started"
     /\ ~cancelled
     /\ partialFile' = "absent"
@@ -130,7 +130,7 @@ WorkerSpawnError == \* sync/sync.py:663-668
         >>
 
 \* Running ffmpeg creates and writes bytes into the hidden partial file.
-FfmpegWritePartial == \* sync/sync.py:679-694
+FfmpegWritePartial == \* sync/sync.py:680-695
     /\ procState = "running"
     /\ partialFile = "absent"
     /\ partialFile' = "writing"
@@ -142,7 +142,7 @@ FfmpegWritePartial == \* sync/sync.py:679-694
         >>
 
 \* Running ffmpeg finishes writing complete output and exits 0.
-FfmpegFinishOk == \* sync/sync.py:691-695
+FfmpegFinishOk == \* sync/sync.py:692-696
     /\ procState = "running"
     /\ partialFile = "writing"
     /\ procState' = "exited_ok"
@@ -155,7 +155,7 @@ FfmpegFinishOk == \* sync/sync.py:691-695
 
 \* Running ffmpeg exits non-zero (with or without partial bytes on disk).
 \* _stop_if_stuck() killing a stuck ffmpeg ends here too.
-FfmpegFinishErr == \* sync/sync.py:691-695
+FfmpegFinishErr == \* sync/sync.py:692-696
     /\ procState = "running"
     /\ procState' = "exited_err"
     /\ UNCHANGED <<
@@ -166,7 +166,7 @@ FfmpegFinishErr == \* sync/sync.py:691-695
         >>
 
 \* Worker finishes reading progress pipe and returns from proc.wait().
-WorkerProcWaited == \* sync/sync.py:695
+WorkerProcWaited == \* sync/sync.py:696
     /\ workerState = "reading"
     /\ procState \in {"exited_ok", "exited_err", "terminated"}
     /\ workerState' = "waited"
@@ -179,7 +179,7 @@ WorkerProcWaited == \* sync/sync.py:695
 
 \* Worker enters commit _lock after cancel() set _cancelled: unlinks partial,
 \* never replaces out.
-WorkerFinishCancelled == \* sync/sync.py:699-705
+WorkerFinishCancelled == \* sync/sync.py:700-706
     /\ workerState = "waited"
     /\ cancelled
     /\ partialFile' = "absent"
@@ -195,7 +195,7 @@ WorkerFinishCancelled == \* sync/sync.py:699-705
 
 \* Worker enters commit _lock with ~_cancelled and returncode == 0:
 \* atomically replaces out with partial and marks state done.
-WorkerCommitOk == \* sync/sync.py:706-714
+WorkerCommitOk == \* sync/sync.py:707-715
     /\ workerState = "waited"
     /\ ~cancelled
     /\ procState = "exited_ok"
@@ -213,7 +213,7 @@ WorkerCommitOk == \* sync/sync.py:706-714
 
 \* Worker enters commit _lock with ~_cancelled and non-zero returncode:
 \* unlinks partial and clears tracked handles before reading stderr tail.
-WorkerCleanupErr == \* sync/sync.py:715-717
+WorkerCleanupErr == \* sync/sync.py:716-718
     /\ workerState = "waited"
     /\ ~cancelled
     /\ procState \in {"exited_err", "terminated"}
@@ -228,7 +228,7 @@ WorkerCleanupErr == \* sync/sync.py:715-717
         >>
 
 \* Worker publishes final error message after reading stderr.
-WorkerReportErr == \* sync/sync.py:718-722
+WorkerReportErr == \* sync/sync.py:719-723
     /\ workerState = "err_reporting"
     /\ jobState' = "error"
     /\ workerState' = "idle"
@@ -240,7 +240,7 @@ WorkerReportErr == \* sync/sync.py:718-722
 
 \* Main thread receives SIGTERM, SIGHUP or SIGINT, enters serve() finally, ignores
 \* all three from then on, and takes the ExportJob.cancel() lock section.
-ReceiveSigterm == \* sync/sync.py:564-568, sync/sync.py:1048-1050, sync/sync.py:1079-1081
+ReceiveSigterm == \* sync/sync.py:564-568, sync/sync.py:1053-1055, sync/sync.py:1084-1086
     /\ mainState = "serving"
     /\ sigtermArmed
     /\ sigtermArmed' = FALSE
@@ -254,7 +254,7 @@ ReceiveSigterm == \* sync/sync.py:564-568, sync/sync.py:1048-1050, sync/sync.py:
         >>
 
 \* A second SIGINT or SIGTERM during cancel() is ignored because SIG_IGN is set.
-RepeatSigtermIgnored == \* sync/sync.py:1025-1028
+RepeatSigtermIgnored == \* sync/sync.py:1030-1033
     /\ mainState \in {"cancelling_term", "cancelling_join", "cancelling_clean"}
     /\ ~sigtermArmed
     /\ ~repeatSigtermSeen
