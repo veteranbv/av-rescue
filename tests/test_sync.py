@@ -519,9 +519,9 @@ def test_export_removes_what_a_crash_left(sync, tmp_path):
     dead, live, other = (
         tmp_path / f".{name}.mp4"
         for name in (
-            "clip.synced.partial-dead",
-            "clip.synced.partial-live",
-            "clip2.synced.partial-dead",
+            "clip.synced.partial-0123dead",
+            "clip.synced.partial-0123beef",
+            "clip2.synced.partial-0123dead",
         )
     )
     for path in (dead, live, other):
@@ -534,11 +534,37 @@ def test_export_removes_what_a_crash_left(sync, tmp_path):
     assert not dead.exists() and live.exists() and other.exists()
 
 
+def test_export_keeps_what_it_did_not_make_and_what_was_selected(sync, tmp_path):
+    """Someone may be rescuing the sound of an export that a crash cut short."""
+    names = ("0123dead", "4567dead", "89abdead", "saved")
+    left, chosen, linked, foreign = files = [
+        tmp_path / f".v.synced.partial-{name}.mp4" for name in names
+    ]
+    for path in files:
+        path.write_bytes(b"left")
+        os.utime(path, (0, 0))
+    link = tmp_path / "rescue.mp4"
+    link.symlink_to(linked)
+    app = sync.App(
+        [
+            media(sync, str(tmp_path / "v.mp4"), True, 10, None),
+            sync.Media("m1", chosen, chosen.name, True, 10, 48000),
+            sync.Media("m2", link, link.name, True, 10, 48000),
+        ]
+    )
+    app.media["m"].path.write_bytes(b"video")
+    out = tmp_path / "v.synced.mp4"
+    app.export.start(["false", str(out)], out, 10.0)
+    app.export._thread.join(timeout=15)
+    assert not left.exists()
+    assert chosen.exists() and linked.exists() and foreign.exists()
+
+
 def test_leftovers_are_found_for_a_name_with_brackets(sync, tmp_path):
-    left = tmp_path / ".talk [1].synced.partial-dead.mp4"
+    left = tmp_path / ".talk [1].synced.partial-0123dead.mp4"
     left.write_bytes(b"left")
     os.utime(left, (0, 0))
-    sync.remove_abandoned(tmp_path / "talk [1].synced.mp4")
+    sync.remove_abandoned(tmp_path / "talk [1].synced.mp4", [])
     assert not left.exists()
 
 

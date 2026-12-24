@@ -534,21 +534,26 @@ def last_lines(log: IO[bytes], count: int = 12) -> str:
     return "\n".join(log.read().decode(errors="replace").strip().splitlines()[-count:])
 
 
-def remove_abandoned(out: Path) -> None:
+def remove_abandoned(out: Path, sources: list[Path]) -> None:
     """Delete partial files of this export that a crash left behind.
 
     A running export is stopped once its file stands still for this long.
+    Any doubt about a file, such as a source that cannot be read, keeps it.
     """
-    for path in out.parent.glob(f".{glob.escape(out.stem)}.partial-*{out.suffix}"):
+    ours = f".{glob.escape(out.stem)}.partial-{'[0-9a-f]' * 8}{out.suffix}"
+    for path in out.parent.glob(ours):
         with contextlib.suppress(OSError):
-            if time.time() - path.stat().st_mtime > EXPORT_STALL_SECONDS:
+            if time.time() - path.stat().st_mtime > EXPORT_STALL_SECONDS and not any(
+                path.samefile(source) for source in sources
+            ):
                 path.unlink()
 
 
 class ExportJob:
     """One ffmpeg export at a time, with progress for the page to poll."""
 
-    def __init__(self) -> None:
+    def __init__(self, sources: list[Path] | None = None) -> None:
+        self._sources = sources or []  # never deleted, whatever their name
         self._lock = threading.Lock()
         self._status: dict = {"state": "idle"}
         self._proc: subprocess.Popen | None = None
@@ -640,7 +645,7 @@ class ExportJob:
         # Write beside the target and rename on success, so a failed export
         # never leaves a truncated file where a good one used to be.
         try:
-            remove_abandoned(out)
+            remove_abandoned(out, self._sources)
             self._ffmpeg(
                 [
                     *cmd[:-1],
@@ -836,7 +841,7 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
 class App:
     def __init__(self, media: list[Media]):
         self.media = {m.id: m for m in media}
-        self.export = ExportJob()
+        self.export = ExportJob([m.path for m in media])
         self._envelopes: dict[str, np.ndarray] = {}
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._locks_guard = threading.Lock()
