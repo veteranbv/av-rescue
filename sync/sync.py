@@ -963,6 +963,9 @@ def serve(app: App, port: int, open_browser: bool) -> None:
         except KeyboardInterrupt:
             pass
         finally:
+            # A second Ctrl+C or SIGTERM must not interrupt the cleanup.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             app.export.cancel()
 
 
