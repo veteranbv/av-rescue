@@ -302,10 +302,11 @@ def test_prop_parse_probe_contract(sync, payload: str) -> None:
     result = sync.parse_probe(payload)
     if result is None:
         return
-    is_video, duration, sample_rate = result
+    is_video, duration, sample_rate, start = result
     assert isinstance(is_video, bool)
     assert isinstance(duration, float)
     assert math.isfinite(duration) and duration >= 1.0
+    assert isinstance(start, float) and math.isfinite(start)
     assert sample_rate is None or (
         isinstance(sample_rate, int)
         and not isinstance(sample_rate, bool)

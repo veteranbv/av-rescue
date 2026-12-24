@@ -41,7 +41,7 @@ import time
 import traceback
 import webbrowser
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -88,6 +88,12 @@ DRIFT_RESAMPLE_RATE = 384_000
 # so sample 0 is time 0, as it is for the picture, the page, and the export.
 FROM_ZERO = "aresample=async=1:first_pts=0"
 
+# A file can start later than 0, for example after a cut without re-encoding.
+# ffmpeg counts from its start, but browsers show the file's own times. Past
+# this difference, the page plays a copy that starts at 0.
+MAX_START_S = 0.05
+SPARE_DISK_BYTES = 1 << 30
+
 # Analysis: a speech-band loudness envelope with 10 ms frames.
 DECODE_RATE = 8_000
 ENV_RATE = 100
@@ -133,6 +139,9 @@ class Media:
     is_video: bool
     duration: float
     sample_rate: int | None  # None when the file has no audio stream
+    start: float = 0.0  # the file's own time at its first picture or sound
+    played: Path | None = None  # copy for the page, when start is not near 0
+    warning: str = ""
 
     def public(self) -> dict:
         return {
@@ -141,14 +150,15 @@ class Media:
             "duration": self.duration,
             "kind": "video" if self.is_video else "audio",
             "hasAudio": self.sample_rate is not None,
+            "warning": self.warning,
         }
 
 
 # --- media discovery --------------------------------------------------------
 
 
-def parse_probe(stdout: str) -> tuple[bool, float, int | None] | None:
-    """Parse ffprobe JSON into (has picture, duration, audio sample rate)."""
+def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
+    """Parse ffprobe JSON into (has picture, duration, audio sample rate, start)."""
     try:
         info = json.loads(stdout)
     except ValueError:
@@ -193,11 +203,15 @@ def parse_probe(stdout: str) -> tuple[bool, float, int | None] | None:
         return None
     if not math.isfinite(duration) or duration < 1 or not (is_video or sample_rate):
         return None
-    return is_video, duration, sample_rate
+    try:
+        start = float(fmt.get("start_time") or 0)
+    except (TypeError, ValueError):  # not every container has one
+        start = 0.0
+    return is_video, duration, sample_rate, start if math.isfinite(start) else 0.0
 
 
-def probe(path: Path) -> tuple[bool, float, int | None] | None:
-    """(has picture, duration, audio sample rate) or None if not usable media."""
+def probe(path: Path) -> tuple[bool, float, int | None, float] | None:
+    """(has picture, duration, audio sample rate, start) or None if not usable."""
     result = subprocess.run(
         [
             "ffprobe",
@@ -206,7 +220,8 @@ def probe(path: Path) -> tuple[bool, float, int | None] | None:
             "-of",
             "json",
             "-show_entries",
-            "format=duration:stream=codec_type,sample_rate:stream_disposition=attached_pic",
+            "format=duration,start_time:stream=codec_type,sample_rate"
+            ":stream_disposition=attached_pic",
             str(path),
         ],
         check=False,
@@ -250,6 +265,72 @@ def discover(inputs: list[Path]) -> list[Media]:
         )
         media.append(Media(f"m{len(media)}", path, name, *info))
     return media
+
+
+def play_from_zero(item: Media, folder: Path) -> Media:
+    """Give the page a copy that starts at 0, if the file itself does not.
+
+    Only the page uses the copy. The export and the analysis read the original.
+    """
+    if abs(item.start) <= MAX_START_S:
+        return item
+    print(
+        f"{item.name} starts at {item.start:.2f} s, not 0: "
+        "making a temporary copy for the page",
+        flush=True,
+    )
+    suffix = item.path.suffix.lower()
+    known = suffix in MEDIA_TYPES
+    if not known:
+        suffix = ".mp4" if item.is_video else ".m4a"
+    copy = folder / f"{item.id}{suffix}"
+    streams = ["-map", "0:v:0"] if item.is_video else []
+    if item.sample_rate is not None:
+        streams += ["-map", "0:a:0"]
+    cmd = ["ffmpeg", "-i", str(item.path), *streams, "-c", "copy", str(copy)]
+
+    problem = ""
+    try:
+        size = item.path.stat().st_size
+        if shutil.disk_usage(folder).free < size + SPARE_DISK_BYTES:
+            problem = f"not enough free disk space in {folder.parent}"
+        else:
+            quiet = ["-hide_banner", "-nostdin", "-v", "error"]
+            result = subprocess.run(
+                [cmd[0], *quiet, *cmd[1:]],
+                check=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+            info = None if result.returncode else probe(copy)
+            if info and info[0] == item.is_video and abs(info[3]) <= MAX_START_S:
+                return replace(item, played=copy, duration=info[1])
+            problem = (result.stderr.strip().splitlines() or ["the copy is unusable"])[
+                -1
+            ]
+    except OSError as e:
+        problem = str(e)
+    with contextlib.suppress(OSError):
+        copy.unlink(missing_ok=True)
+
+    # The user can make the same copy elsewhere. A container that the page has
+    # no type for is converted instead, because copying is what may have failed.
+    by_hand = ["ffmpeg", "-i", str(item.path), *streams]
+    if known:
+        by_hand += ["-c", "copy"]
+    by_hand.append(str(item.path.with_name(f"{item.path.stem}.from-zero{suffix}")))
+    warning = (
+        f"{item.name} starts at {item.start:.2f} s, not 0, so the page can show it "
+        "that far off from the export."
+    )
+    print(
+        f"warning: {warning}\n"
+        f"  The temporary copy failed: {problem}\n"
+        f"  Make a copy yourself and use that one:\n  {shlex.join(by_hand)}",
+        flush=True,
+    )
+    return replace(item, warning=warning + " The terminal shows how to fix it.")
 
 
 # --- analysis ---------------------------------------------------------------
@@ -906,7 +987,8 @@ class Handler(BaseHTTPRequestHandler):
             self._file(PAGE, "text/html; charset=utf-8")
         elif path.startswith("/media/"):
             item = app.get(path.removeprefix("/media/"))
-            self._file(item.path, MEDIA_TYPES.get(item.path.suffix.lower()))
+            file = item.played or item.path
+            self._file(file, MEDIA_TYPES.get(file.suffix.lower()))
         elif path == "/api/media":
             self._json(
                 {"envRate": ENV_RATE, "media": [m.public() for m in app.media.values()]}
@@ -1078,7 +1160,16 @@ def main() -> None:
         v.is_video and any(a is not v and a.sample_rate for a in media) for v in media
     ):
         sys.exit("error: need a video and at least one other file with audio")
-    serve(App(media), args.port, not args.no_browser)
+    with tempfile.TemporaryDirectory(
+        prefix="av-sync-", ignore_cleanup_errors=True
+    ) as folder:
+        try:
+            media = [play_from_zero(m, Path(folder)) for m in media]
+            serve(App(media), args.port, not args.no_browser)
+        except KeyboardInterrupt:
+            sys.exit(128 + signal.SIGINT)
+        finally:
+            ignore_stop_signals()
 
 
 def _handle_stop(signum: int, _frame: object) -> None:
