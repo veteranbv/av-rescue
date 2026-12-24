@@ -74,6 +74,17 @@ MEDIA_TYPES = {
 # Folders are searched for these too. Most browsers cannot play them, so a copy
 # for the page is an .mp4 or .m4a.
 OTHER_MEDIA = {".3gp", ".flv", ".m2ts", ".mpeg", ".mpg", ".mts", ".vob", ".wma", ".wmv"}
+# Sound files without an index, by container and codec as ffprobe calls them. After
+# a jump a browser guesses the place and can be half a minute off or more: WebKit
+# (Safari) in all of these, the others in MP3 and AAC. The page plays a copy in a
+# container that has an index and that all of them open. There is none for Vorbis:
+# WebKit and Firefox refuse it in .mp4, and WebKit gave no sound for .webm in a test.
+INDEXED = {
+    ("mp3", "mp3"): ".mov",  # WebKit refuses it in .mp4
+    ("aac", "aac"): ".m4a",
+    ("flac", "flac"): ".mp4",
+    ("ogg", "opus"): ".mp4",
+}
 # These containers do not store when to show each picture. Other containers need
 # that, so ffmpeg has to work it out.
 NO_PICTURE_TIMES = {".avi", ".mpeg", ".mpg", ".vob"}
@@ -146,6 +157,7 @@ class Media:
     duration: float  # inf when the file does not store it
     sample_rate: int | None  # None when the file has no audio stream
     start: float = 0.0  # the file's own time at its first picture or sound
+    kind: tuple[str, str] = ("", "")  # container and audio codec, not from the name
     played: Path | None = None  # copy for the page, see play_from_zero
     warning: str = ""
 
@@ -163,8 +175,10 @@ class Media:
 # --- media discovery --------------------------------------------------------
 
 
-def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
-    """Parse ffprobe JSON into (has picture, duration, audio sample rate, start)."""
+def parse_probe(
+    stdout: str,
+) -> tuple[bool, float, int | None, float, tuple[str, str]] | None:
+    """Parse ffprobe JSON into what probe() returns."""
     try:
         info = json.loads(stdout)
     except ValueError:
@@ -184,6 +198,7 @@ def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
         for s in streams
     )
     sample_rate: int | None = None
+    codec = None
     for s in streams:
         if s.get("codec_type") != "audio":
             continue
@@ -198,6 +213,7 @@ def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
             continue
         if parsed > 0:
             sample_rate = parsed
+            codec = s.get("codec_name")
             break
     fmt = info.get("format")
     if not isinstance(fmt, dict) or not (is_video or sample_rate):
@@ -216,11 +232,16 @@ def parse_probe(stdout: str) -> tuple[bool, float, int | None, float] | None:
         start = float(fmt.get("start_time") or 0)
     except (TypeError, ValueError):  # not every container has one
         start = 0.0
-    return is_video, duration, sample_rate, start if math.isfinite(start) else 0.0
+    if not math.isfinite(start):
+        start = 0.0
+    kind = str(fmt.get("format_name")), str(codec)
+    return is_video, duration, sample_rate, start, kind
 
 
-def probe(path: Path) -> tuple[bool, float, int | None, float] | None:
-    """(has picture, duration, audio sample rate, start) or None if not usable."""
+def probe(
+    path: Path,
+) -> tuple[bool, float, int | None, float, tuple[str, str]] | None:
+    """(has picture, duration, audio sample rate, start, kind) or None if not usable."""
     result = subprocess.run(
         [
             "ffprobe",
@@ -229,7 +250,8 @@ def probe(path: Path) -> tuple[bool, float, int | None, float] | None:
             "-of",
             "json",
             "-show_entries",
-            "format=duration,start_time:stream=codec_type,sample_rate"
+            "format=format_name,duration,start_time"
+            ":stream=codec_type,codec_name,sample_rate"
             ":stream_disposition=attached_pic",
             str(path),
         ],
@@ -282,22 +304,28 @@ def picture_times(path: Path) -> list[str]:
 
 
 def play_from_zero(item: Media, folder: Path) -> Media | None:
-    """Give the page a copy that starts at 0 and has a length, if the file does not.
+    """Give the page a copy if it cannot play the file on the export's clock.
 
-    Only the page uses the copy. The export and the analysis read the original.
+    The copy starts at 0, has a length and has an index. Only the page uses it.
+    The export and the analysis read the original.
     The result is None if that leaves the length unknown.
     """
     has_length = math.isfinite(item.duration)
-    if has_length and abs(item.start) <= MAX_START_S:
+    starts_late = abs(item.start) > MAX_START_S
+    indexed = None if item.is_video else INDEXED.get(item.kind)
+    if has_length and not starts_late and not indexed:
         return item
-    if has_length:
+    if not has_length:
+        reason = f"{item.name} does not say how long it is"
+        result = "it is left out"
+    elif starts_late:
         reason = f"{item.name} starts at {item.start:.2f} s, not 0"
         result = "the page can show it that far off from the export"
     else:
-        reason = f"{item.name} does not say how long it is"
-        result = "it is left out"
+        reason = f"{item.name} has no index"
+        result = "after a jump the page can play it seconds off from the export"
     print(f"{reason}: making a temporary copy for the page", flush=True)
-    suffix = item.path.suffix.lower()
+    suffix = indexed or item.path.suffix.lower()
     known = suffix in MEDIA_TYPES
     if not known:
         suffix = ".mp4" if item.is_video else ".m4a"

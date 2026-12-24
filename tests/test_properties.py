@@ -306,13 +306,14 @@ def test_prop_parse_probe_contract(sync, payload: str) -> None:
     result = sync.parse_probe(payload)
     if result is None:
         return
-    is_video, duration, sample_rate, start = result
+    is_video, duration, sample_rate, start, kind = result
     assert isinstance(is_video, bool)
     assert isinstance(duration, float) and duration >= 1.0
     # Only a file that stores no length has none.
     stored = json.loads(payload)["format"].get("duration")
     assert math.isinf(duration) == (stored is None)
     assert isinstance(start, float) and math.isfinite(start)
+    assert [type(part) for part in kind] == [str, str]
     assert sample_rate is None or (
         isinstance(sample_rate, int)
         and not isinstance(sample_rate, bool)
