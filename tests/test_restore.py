@@ -36,6 +36,19 @@ def test_parse_loudnorm_silence(restore):
     assert restore.parse_loudnorm(report)[0] == float("-inf")
 
 
+@pytest.mark.parametrize("title", ["Réunion".encode("latin-1"), "会议".encode("gbk")])
+def test_measure_reads_past_a_tag_that_is_not_utf8(restore, ffmpeg, tmp_path, title):
+    wav = write_wav(tmp_path / "in.wav", speech_like(3, 16_000, 1), 16_000)
+    plain = restore.measure(wav)
+    title += b"\0" * (2 - len(title) % 2)
+    tag = b"INFOINAM" + len(title).to_bytes(4, "little") + title
+    data = bytearray(wav.read_bytes())
+    data += b"LIST" + len(tag).to_bytes(4, "little") + tag
+    data[4:8] = (len(data) - 8).to_bytes(4, "little")
+    wav.write_bytes(data)
+    assert restore.measure(wav) == plain
+
+
 def test_master_filter_keeps_length_and_timing(restore):
     chain = restore.master_filter(4.5, 16_000, 320_000)
     assert chain.startswith("volume=4.50dB,aresample=64000,alimiter=")
@@ -83,6 +96,29 @@ def test_restore_hardlink_output_rejected(restore, tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["restore.py", str(src), "-o", str(hardlink)])
     with pytest.raises(SystemExit, match="overwrite the input"):
         restore.main()
+
+
+def test_restore_refuses_an_unusable_output_before_it_starts(
+    restore, tmp_path, monkeypatch
+):
+    src = write_wav(tmp_path / "in.wav", np.full(16_000, 0.2), 16_000)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+
+    def started(*args, **kwargs):
+        raise AssertionError("started to work on the recording")
+
+    monkeypatch.setattr(restore.subprocess, "run", started)
+    outputs = {folder: "is a folder", locked / "out.wav": "cannot write to"}
+    if os.name == "nt" or os.geteuid() == 0:
+        del outputs[locked / "out.wav"]  # the mode does not keep these out
+    for output, message in outputs.items():
+        monkeypatch.setattr("sys.argv", ["restore.py", str(src), "-o", str(output)])
+        with pytest.raises(SystemExit, match=message):
+            restore.main()
+    assert list(folder.iterdir()) == []
 
 
 def test_restore_stop_handler_disarms_every_stop_signal(restore, monkeypatch):
