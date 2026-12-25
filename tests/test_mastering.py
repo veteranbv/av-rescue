@@ -13,7 +13,7 @@ def master(restore, tmp_path, monkeypatch):
     src.write_bytes(b"recording")
     dst.write_bytes(b"earlier output")
 
-    def run(cleaned_lufs, *pass_lufs):
+    def run(cleaned_lufs, *pass_lufs, dst=dst):
         levels = iter(pass_lufs)
         passes = []
 
@@ -37,10 +37,16 @@ def master(restore, tmp_path, monkeypatch):
         try:
             restore.main()
         finally:
-            assert list(tmp_path.glob(".out.partial-*")) == []
+            assert list(tmp_path.glob(".*.partial-*")) == []
         return passes
 
     return dst, run
+
+
+def test_output_name_may_be_as_long_as_the_drive_allows(master, tmp_path):
+    longest = tmp_path / ("a" * 251 + ".wav")
+    master[1](-25.0, -18.0, dst=longest)
+    assert longest.read_bytes() == b"pass 1"
 
 
 def test_silent_master_is_not_published(master):

@@ -313,6 +313,11 @@ def main() -> None:
     dst = (args.output or src.with_name(f"{src.stem}.restored.wav")).resolve()
     if not src.is_file():
         fail(f"{src} not found")
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            dst.lstat()
+    except OSError as e:  # the name can be too long
+        fail(f"cannot write {dst}: {e.strerror}")
     if dst == src or (dst.exists() and src.samefile(dst)):
         fail("output would overwrite the input")
     if not dst.parent.is_dir():
@@ -394,7 +399,7 @@ def main() -> None:
         # or ffmpeg failure never truncates dst or exposes an uncalibrated pass.
         fd, raw_partial = tempfile.mkstemp(
             dir=dst.parent,
-            prefix=f".{dst.stem}.partial-",
+            prefix=f".{dst.stem[:50]}.partial-",  # or it may get too long
             suffix=out_suffix,
         )
         os.close(fd)
