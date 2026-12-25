@@ -95,6 +95,9 @@ NO_PICTURE_TIMES = {"avi", "mpeg", "mpegvideo"}
 # other input container is exported as Matroska, which accepts every codec.
 EXPORT_CONTAINERS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 EXPORT_AUDIO_RATE = 48_000
+# Opus takes only these. The surround sound of a camcorder is 5.1(side), which
+# becomes 5.1 without a change to any speaker.
+OPUS_LAYOUTS = "7.1|6.1|5.1|5.0|quad|3.0|stereo|mono"
 # An export whose position and file both stand still this long is stuck. It is
 # long because skipping far into a recording on a slow disk shows neither.
 EXPORT_STALL_SECONDS = 600
@@ -807,6 +810,7 @@ def export_command(
 
     suffix = out.suffix.lower()
     if suffix == ".webm":
+        chain.append(f"aformat=channel_layouts={OPUS_LAYOUTS}")
         codec = ["-c:a", "libopus", "-b:a", "128k"]
     else:
         # ffmpeg's other coders, its default included, can loop forever on

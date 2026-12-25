@@ -377,6 +377,42 @@ def test_webm_is_exported_with_opus(sync):
     assert "libopus" in cmd and "+faststart" not in cmd
 
 
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [("mono", 1), ("stereo", 2), ("4.0", 5), ("5.1", 6), ("5.1(side)", 6)],
+)
+def test_surround_sound_fits_in_webm(sync, ffmpeg, tmp_path, layout, expected):
+    """Opus takes fewer arrangements of speakers than other codecs have.
+
+    The sound of a camcorder is 5.1(side).
+    """
+    clip, sound = tmp_path / "clip.webm", tmp_path / "surround.wav"
+    make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+    subprocess.run([*make, "color=s=64x48:r=5:d=2", "-c:v", "libvpx", clip], check=True)
+    count = {"mono": 1, "stereo": 2, "4.0": 4}.get(layout, 6)
+    tones = "|".join(f"0.1*sin({(i + 3) * 200}*PI*t)" for i in range(count))
+    subprocess.run(
+        [*make, f"aevalsrc={tones}:c={layout}:s=48000:d=2", sound], check=True
+    )
+    [video, audio] = sync.discover([clip, sound])
+    assert not audio.tracks  # the file names its speakers
+    out = sync.export_path(video)
+    done = subprocess.run(
+        sync.export_command(video, audio, [{"video": 0, "audio": 0}], out),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+    decode = ["ffmpeg", "-v", "error", "-i", out, "-f", "f32le", "-"]
+    raw = subprocess.run(decode, check=True, capture_output=True).stdout
+    heard = np.frombuffer(raw, np.float32).reshape(-1, expected)[24_000:72_000]
+    levels = 2 * np.abs(np.fft.rfft(heard, axis=0)).max(axis=1) / len(heard)
+    for i in range(count):  # one second has a frequency step of 1 Hz
+        assert levels[(i + 3) * 100] > 0.05
+
+
 @pytest.mark.parametrize("rate,offset", [(1.0, 7.25), (1.004, -3.0)])
 def test_export_end_to_end(sync, ffmpeg, tmp_path, rate, offset):
     """Exported audio lines up with the camera's own track across the whole video."""
