@@ -200,10 +200,12 @@ def test_sync_stop_drops_partial_export(tmp_path, ffmpeg, signals, code, nohup):
                 break
         assert url, log
         port = urllib.parse.urlsplit(url).port
-        body = json.dumps(
-            {"video": "m0", "audio": "m1", "anchors": [{"video": 0, "audio": 0}]}
-        ).encode()
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/media")
+        video, audio = [m["id"] for m in json.load(conn.getresponse())["media"]]
+        body = json.dumps(
+            {"video": video, "audio": audio, "anchors": [{"video": 0, "audio": 0}]}
+        ).encode()
         conn.request(
             "POST",
             "/api/export",
@@ -260,7 +262,7 @@ def test_sync_stop_drops_the_copies_for_the_page(tmp_path, ffmpeg, stop, code, c
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
         '  case "$arg" in\n'
-        "    */av-sync-*/m0.mkv)\n"
+        "    */av-sync-*/*.mkv)\n"
         '      printf partial > "$arg"\n'
         f'      echo $$ > "{pid_file}"\n'
         "      exec sleep 60\n"
@@ -294,7 +296,7 @@ def test_sync_stop_drops_the_copies_for_the_page(tmp_path, ffmpeg, stop, code, c
             return b"av-sync running at " in log.read_bytes()
 
         _wait(ready, 15, "sync never got this far")
-        assert len(list(scratch.glob("av-sync-*/m0.mkv"))) == 1
+        assert len(list(scratch.glob("av-sync-*/*.mkv"))) == 1
         os.kill(proc.pid, stop)
         if code is None:  # Ctrl+C is how to end the server, but not a copy.
             code = 130 if copying else 0
