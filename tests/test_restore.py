@@ -111,7 +111,11 @@ def test_restore_refuses_an_unusable_output_before_it_starts(
         raise AssertionError("started to work on the recording")
 
     monkeypatch.setattr(restore.subprocess, "run", started)
-    outputs = {folder: "is a folder", locked / "out.wav": "cannot write to"}
+    outputs = {
+        folder: "is a folder",
+        tmp_path / ("a" * 252 + ".wav"): "cannot write",
+        locked / "out.wav": "cannot write to",
+    }
     if os.name == "nt" or os.geteuid() == 0:
         del outputs[locked / "out.wav"]  # the mode does not keep these out
     for output, message in outputs.items():

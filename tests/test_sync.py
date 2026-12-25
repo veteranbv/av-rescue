@@ -940,6 +940,31 @@ def test_stereo_and_surround_sound_stay_as_they_are(
     assert found == pytest.approx(downmix, abs=0.005)
 
 
+@pytest.mark.parametrize("owner", ["video", "sound"])
+def test_export_has_the_chapters_of_the_video(sync, picture, tmp_path, owner):
+    """Those of the sound file are for its own times, so they would be wrong."""
+    marks = tmp_path / "marks.txt"
+    marks.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\n")
+    tone = write_wav(tmp_path / "tone.wav", np.full(16_000, 0.1), 8_000)
+    files = {"video": picture, "sound": tone}
+    marked = tmp_path / ("marked" + picture.suffix)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", files[owner], "-i", marks, "-map", "0",
+         "-map_chapters", "1", marked],
+        check=True,
+    )  # fmt: skip
+    video, sound = sync.discover((files | {owner: marked}).values())
+    exported = tmp_path / "out.mp4"
+    command = sync.export_command(video, sound, [{"video": 0, "audio": 0}], exported)
+    subprocess.run(command, check=True, capture_output=True)
+    chapters = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_chapters", "-of", "csv", exported],
+        check=True,
+        capture_output=True,
+    ).stdout.splitlines()
+    assert len(chapters) == (owner == "video")
+
+
 def test_auto_sync_hears_the_track_that_ffmpeg_takes_for_a_subwoofer(
     sync, ffmpeg, tmp_path
 ):

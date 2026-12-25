@@ -828,6 +828,8 @@ def export_command(
         "0:v:0",
         "-map",
         "[a]",
+        "-map_chapters",
+        "0",  # those of the audio file have its times
         "-c:v",
         "copy",
         *codec,
