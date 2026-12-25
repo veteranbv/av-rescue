@@ -131,6 +131,16 @@ def test_safari_does_not_seek_forever():
     assert use("Safari", 8, landing=0.02)[0]["seeks"] <= 3
 
 
+@pytest.mark.parametrize("player", ["vid", "aud"])
+@pytest.mark.parametrize("code", [2, 3, 4])
+def test_page_only_blames_the_file_if_it_cannot_be_played(player, code):
+    broken = f"{player}.error = {{ code: {code} }}; {player}.dispatchEvent(new Event('error'))"
+    says = use("Chrome", 1, broken, 0.1)[-1]["says"][player == "aud"]
+
+    assert ("can't play talk." in says) == (code != 2)
+    assert ("reload this page" in says) == (code == 2)
+
+
 def test_audio_of_unknown_length_plays_in_safari():
     reports = use("Safari", 8, "seekVideo(100)", 6, guess=5)
     assert all(report["playing"] for report in reports)

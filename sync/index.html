@@ -809,12 +809,18 @@ $("copyCmd").onclick = async () => {
 vid.addEventListener("seeked", () => { if (S.mode === "locked") followVideo(); });
 vid.addEventListener("pause", () => { if (S.mode === "locked") aud.pause(); });
 vid.addEventListener("ended", pause);
+function whyNot(media, name, advice) {
+  return media.error?.code === 2  // MEDIA_ERR_NETWORK: sync has ended, or runs with other files
+    ? `Could not load more of ${name}. Start sync again if it has ended, then reload this page.`
+    : `This browser can't play ${name}. ${advice}`;
+}
 vid.addEventListener("error", () => {
-  $("vidMsg").textContent = `This browser can't play ${S.video?.name}. Auto-sync and export still work; `
-    + "for a picture, try Chrome or Safari, or convert the video to H.264 MP4.";
+  $("vidMsg").textContent = whyNot(vid, S.video?.name, "Auto-sync and export still work; "
+    + "for a picture, try Chrome or Safari, or convert the video to H.264 MP4.");
   $("vidMsg").hidden = false;
 });
-aud.addEventListener("error", () => setMsg($("syncMsg"), `This browser can't play ${S.audio?.name}. Try a WAV or M4A copy.`, "err"));
+aud.addEventListener("error", () =>
+  setMsg($("syncMsg"), whyNot(aud, S.audio?.name, "Try a WAV or M4A copy."), "err"));
 
 window.addEventListener("keydown", (e) => {
   if (e.target.closest("select, input, textarea, summary") || e.metaKey || e.ctrlKey) return;

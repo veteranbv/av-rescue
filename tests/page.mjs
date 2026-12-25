@@ -73,7 +73,7 @@ const answers = {
 const sound = new Player(browser, 600 + (browser.guess ?? 0), [true]);
 const elements = { vid: new Player({ landing: browser.picture }, 600, [true, false]) };
 const page = vm.createContext({
-  console,
+  console, Event,
   document: Object.assign(stub(), { getElementById: (id) => (elements[id] ??= stub()) }),
   window: stub(), matchMedia: stub(), getComputedStyle: stub(), requestAnimationFrame: stub(),
   navigator: { vendor: browser.safari ? "Apple Computer, Inc." : "" },
@@ -112,6 +112,7 @@ for (const step of steps) {
   }
   reports.push({
     inStep, off: off(), playing: !sound.paused, seeks: sound.seeks - seeks, speed: sound.speed,
+    says: ["vidMsg", "syncMsg"].map((id) => elements[id]?.textContent),
     tracks: [sound, elements.vid].map((player) => player.audioTracks?.map((track) => track.enabled)),
   });
   seeks = sound.seeks;

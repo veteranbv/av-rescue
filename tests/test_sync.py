@@ -1088,6 +1088,24 @@ def test_serves_media_list(server):
     assert [m["kind"] for m in json.loads(body)["media"]] == ["video", "audio"]
 
 
+def test_a_page_from_an_earlier_run_only_reaches_its_own_files(
+    sync, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sync, "probe", lambda path: (path.suffix == ".mp4", 10, 8000))
+    for day in ("monday", "tuesday"):
+        (tmp_path / day).mkdir()
+        for name in ("talk.mp4", "talk.wav"):
+            (tmp_path / day / name).touch()
+
+    def run(day):
+        return sync.App(sync.discover([tmp_path / day]))
+
+    page = list(run("monday").media)
+    with pytest.raises(sync.ApiError, match="reload"):
+        run("tuesday").pair(*page)
+    assert [m.path.parent.name for m in run("monday").pair(*page)] == ["monday"] * 2
+
+
 def test_serves_the_copy_that_starts_at_zero(sync, server, tmp_path):
     copy = tmp_path / "copy.m4a"
     copy.write_bytes(b"copy")

@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import errno
 import glob
+import hashlib
 import json
 import math
 import os
@@ -78,7 +79,7 @@ OTHER_MEDIA = {".3gp", ".flv", ".m2ts", ".mpeg", ".mpg", ".mts", ".vob", ".wma",
 # a jump a browser guesses the place and can be half a minute off or more: WebKit
 # (Safari) in all of these, the others in MP3 and AAC. The page plays a copy in a
 # container that has an index and that all of them open. There is none for Vorbis:
-# WebKit and Firefox refuse it in .mp4, and WebKit gave no sound for .webm in a test.
+# WebKit and Firefox refuse it in .mp4, and in .webm it came 23 ms late in a test.
 INDEXED = {
     ("mp3", "mp3"): ".mov",  # WebKit refuses it in .mp4
     ("aac", "aac"): ".m4a",
@@ -315,7 +316,10 @@ def discover(inputs: list[Path]) -> list[Media]:
             if names.count(path.name) == 1
             else f"{path.parent.name}/{path.name}"
         )
-        media.append(Media(f"m{len(media)}", path, name, *info))
+        # Every run uses the same port, so a page from an earlier one may ask for files.
+        # It must not get at others than its own.
+        key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+        media.append(Media(key, path, name, *info))
     return media
 
 
@@ -1166,7 +1170,9 @@ class App:
     def get(self, media_id: str | None, *, video: bool = False) -> Media:
         item = self.media.get(media_id or "")
         if item is None or (video and not item.is_video):
-            raise ApiError(HTTPStatus.NOT_FOUND, "unknown media")
+            raise ApiError(
+                HTTPStatus.NOT_FOUND, "this page is from an earlier run; reload it"
+            )
         return item
 
     def pair(self, video_id: str | None, audio_id: str | None) -> tuple[Media, Media]:
