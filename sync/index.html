@@ -188,11 +188,14 @@
 const DETAIL_SPAN = 8;          // seconds shown in the close-up
 const MIN_POINT_GAP = 30;       // a second sync point closer than this measures drift poorly
 const MAX_RATE_ERROR = 0.10;    // matches the server's sanity bound
-const HARD_RESYNC = 0.08;       // seek the audio when it is this far off
+// Safari stops the audio for almost half a second when its speed changes, however
+// little: https://bugs.webkit.org/show_bug.cgi?id=163433. There only seeks correct it.
+const SAFARI = navigator.vendor.startsWith("Apple");
+const HARD_RESYNC = SAFARI ? 0.025 : 0.08;  // seek the audio when it is this far off
 const DEAD_ZONE = 0.008;        // ignore smaller playback error
 const MAX_TRIM = 0.03;          // most the audio speed may bend to catch up
-const SETTLE_MS = 300;          // time after a seek before measuring its latency
-const MAX_LEAD = 0.3;           // cap on the learned seek latency
+const SETTLE = SAFARI ? 0 : 0.1;  // seconds to play after a seek before measuring its latency
+const MAX_LEAD = SAFARI ? 0 : 3;  // cap on the learned seek latency
 const FOLLOW_MS = 50;           // sync loop period; runs even when not painting
 
 const $ = (id) => document.getElementById(id);
@@ -205,7 +208,7 @@ const S = {
   anchors: [], mode: "find", monitor: "new",
   envV: null, envA: null, envCache: new Map(),
   errSmooth: 0, saveTimer: 0, pendingSave: null, loadToken: 0,
-  lead: 0, settleAt: 0, starting: false,
+  leads: {}, landing: null, starting: false,
 };
 
 // ---- formatting -------------------------------------------------------------
@@ -262,7 +265,8 @@ function setAnchors(next, { save = true } = {}) {
   S.anchors = next.map((p) => ({ video: +p.video, audio: +p.audio })).sort((a, b) => a.video - b.video);
   if (save) scheduleSave();
   if (!S.anchors.length) { setMode("find"); return true; }
-  if (S.mode === "locked" && !vid.paused) followVideo();
+  S.landing = null;
+  if (S.mode === "locked" && !vid.paused) followVideo(SAFARI);
   render();
   return true;
 }
@@ -378,8 +382,13 @@ function applyMonitor() {
     b.setAttribute("aria-pressed", String(b.dataset.monitor === S.monitor)));
 }
 function play() {
-  if (S.mode === "find") aud.play().catch(() => {});
   vid.play().catch((e) => setMsg($("syncMsg"), "Playback failed: " + e.message, "err"));
+  if (S.mode === "locked") followVideo(true);
+  if (!aud.paused) return;
+  // Safari lets a sound start by itself, like one that begins later than the picture,
+  // only after a click has started it once.
+  aud.play().catch(() => {});
+  if (S.mode === "locked") aud.pause();
 }
 function pause() { vid.pause(); aud.pause(); }
 function togglePlay() { vid.paused ? play() : pause(); }
@@ -387,36 +396,46 @@ function togglePlay() { vid.paused ? play() : pause(); }
 // Keep the audio on the video's clock. Small errors bend the audio speed a
 // little (inaudible with pitch preserved); large ones seek. A seek lands late
 // by the browser's start-up latency, so that latency is measured after each
-// seek and added to the next one.
+// seek and added to the next one. Until then nothing else may seek: that would
+// start the seek over, and the audio would never get to play.
 function followVideo(hard = false) {
   const m = model();
+  if (hard) S.landing = null;
   if (!m || !S.audio || S.starting) return;
   const target = toAudio(vid.currentTime, m);
   const inRange = target >= 0 && target < S.audio.duration;
-  if (!inRange || vid.paused) {
+  if (!inRange || vid.paused || vid.seeking) {
+    S.landing = null;
     aud.pause();
-    if (inRange) aud.currentTime = target;
+    if (inRange) seek(aud, target);
     return;
   }
   const err = aud.currentTime - target;
-  if (hard || aud.paused || Math.abs(err) > HARD_RESYNC) {
-    aud.currentTime = target + S.lead;
+  const landed = S.landing !== null && !aud.paused;
+  if (landed) {
+    const { at, kind, lead } = S.landing;
+    if (aud.seeking || Math.abs(aud.currentTime - at) < SETTLE) return;
+    S.landing = null;
+    S.leads[kind] = Math.max(0, Math.min(MAX_LEAD, lead - err));
+  }
+  const again = landed && SAFARI;  // see seek()
+  if (hard || aud.paused || Math.abs(err) > (again ? DEAD_ZONE : HARD_RESYNC)) {
+    // Audio that joins a running video, as after every jump, needs less time.
+    const kind = aud.paused && !hard ? "join" : "seek";
+    const lead = S.leads[kind] ?? S.leads.seek ?? 0;
+    const start = target + lead;
+    if (start >= S.audio.duration) { aud.pause(); return; }  // play() would start over at 0
+    seek(aud, start);
     aud.playbackRate = m.rate;
     S.errSmooth = 0;
-    S.settleAt = performance.now() + SETTLE_MS;
+    S.landing = again ? null : { at: start, kind, lead };
     if (aud.paused) {
       S.starting = true;
-      aud.play()
-        .then(() => { S.settleAt = performance.now() + SETTLE_MS; })
-        .catch(() => {})
-        .finally(() => { S.starting = false; });
+      aud.play().catch(() => {}).finally(() => { S.starting = false; });
     }
     return;
   }
-  if (S.settleAt && performance.now() >= S.settleAt) {
-    S.settleAt = 0;
-    S.lead = Math.max(0, Math.min(MAX_LEAD, S.lead - err));
-  }
+  if (SAFARI) return;
   S.errSmooth = 0.85 * S.errSmooth + 0.15 * err;
   const trim = Math.abs(S.errSmooth) < DEAD_ZONE ? 0
     : Math.max(-MAX_TRIM, Math.min(MAX_TRIM, -S.errSmooth * 2));
@@ -424,11 +443,31 @@ function followVideo(hard = false) {
   if (Math.abs(aud.playbackRate - rate) > 0.001) aud.playbackRate = rate;
 }
 
+// In Safari a seek stops the audio for almost half a second too, unless its track is
+// off meanwhile. It then lands up to 90 ms late, but a second seek right after it lands
+// exactly. Other browsers have no audioTracks by default.
+const turnedOff = new Set();
+function seek(media, t) {
+  media.currentTime = t;
+  // If Safari only guesses the length, as for Ogg Vorbis, the audio would end this way.
+  const { duration } = media === vid ? S.video : S.audio;
+  if (!media.seeking || Math.abs(media.duration - duration) > 1) return;
+  for (const track of media.audioTracks ?? []) {
+    if (track.enabled) turnedOff.add(track);
+    track.enabled = false;
+  }
+}
+for (const media of [vid, aud]) media.addEventListener("seeked", () => {
+  if (media === aud && S.mode === "locked" && S.landing !== null) followVideo();
+  for (const track of media.audioTracks ?? []) {
+    if (!media.seeking && turnedOff.delete(track)) track.enabled = true;
+  }
+});
 function seekVideo(t) {
-  vid.currentTime = Math.max(0, Math.min(S.video.duration, t));
+  seek(vid, Math.max(0, Math.min(S.video.duration, t)));
   if (S.mode === "locked") followVideo(true);
 }
-function seekAudio(t) { aud.currentTime = Math.max(0, Math.min(S.audio.duration, t)); }
+function seekAudio(t) { seek(aud, Math.max(0, Math.min(S.audio.duration, t))); }
 
 function setMode(mode) {
   S.mode = mode === "locked" && S.anchors.length ? "locked" : "find";
@@ -767,7 +806,7 @@ $("copyCmd").onclick = async () => {
   setTimeout(() => ($("copyCmd").textContent = "Copy"), 1500);
 };
 
-vid.addEventListener("seeked", () => { if (S.mode === "locked") followVideo(true); });
+vid.addEventListener("seeked", () => { if (S.mode === "locked") followVideo(); });
 vid.addEventListener("pause", () => { if (S.mode === "locked") aud.pause(); });
 vid.addEventListener("ended", pause);
 vid.addEventListener("error", () => {
@@ -796,7 +835,7 @@ new ResizeObserver(() => { drawOverview(); drawDetail(); }).observe($("overview"
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { palette = {}; render(); });
 
 applyMonitor();
-setInterval(() => { if (S.mode === "locked" && !vid.paused) followVideo(); }, FOLLOW_MS);
+setInterval(() => { if (S.mode === "locked" && !vid.paused && !vid.seeking) followVideo(); }, FOLLOW_MS);
 requestAnimationFrame(frame);
 init().catch((e) => setMsg($("syncMsg"), "Could not load media: " + e.message, "err"));
 api("/api/export").then((st) => { if (st.state === "running") followExport(async () => st); })
