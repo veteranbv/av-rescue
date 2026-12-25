@@ -354,23 +354,29 @@ async function chooseAudio(audio) {
   aud.src = `/media/${audio.id}`;
   S.envV = S.envA = null;
   S.anchors = [];
-  S.mode = "find";
-  setMsg($("syncMsg"), "");
+  setMode("find");
+  const warnings = [S.video.warning, audio.warning].filter(Boolean);
+  setMsg($("syncMsg"), warnings.join(" "), "warn");
   setMsg($("exportMsg"), "");
-  render();
-  const [saved, envV, envA] = await Promise.all([
-    api(`/api/sync?video=${S.video.id}&audio=${audio.id}`).catch(() => ({ anchors: null })),
-    envelopeOf(S.video).catch(() => null),
-    envelopeOf(audio).catch(() => null),
-  ]);
+  $("saveState").textContent = "";
+  const saved = api(`/api/sync?video=${S.video.id}&audio=${audio.id}`).catch(() => ({}));
+  const analysis = Promise.all([S.video, audio].map((m) => envelopeOf(m).catch(() => null)));
+  // Either can take a while. Keep what the user does until then.
+  const { anchors } = await saved;
+  if (token !== S.loadToken) return;
+  if (anchors && !S.anchors.length) {
+    S.anchors = anchors;
+    $("saveState").textContent = "Loaded saved sync";
+    setMode("locked");
+  }
+  const [envV, envA] = await analysis;
   if (token !== S.loadToken) return;
   S.envV = envV; S.envA = envA;
-  const warnings = [S.video.warning, audio.warning,
-    envA ? "" : "Could not analyze this audio file; you can still sync by ear."].filter(Boolean);
-  if (warnings.length) setMsg($("syncMsg"), warnings.join(" "), "warn");
-  S.anchors = saved.anchors || [];
-  $("saveState").textContent = saved.anchors ? "Loaded saved sync" : "";
-  setMode(S.anchors.length ? "locked" : "find");
+  if (!envA) {
+    warnings.push("Could not analyze this audio file; you can still sync by ear.");
+    setMsg($("syncMsg"), warnings.join(" "), "warn");
+  }
+  render();
 }
 
 // ---- playback -------------------------------------------------------------------------

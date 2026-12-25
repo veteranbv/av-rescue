@@ -144,3 +144,38 @@ def test_page_only_blames_the_file_if_it_cannot_be_played(player, code):
 def test_audio_of_unknown_length_plays_in_safari():
     reports = use("Safari", 8, "seekVideo(100)", 6, guess=5)
     assert all(report["playing"] for report in reports)
+
+
+@pytest.mark.parametrize("late", ["/api/envelope/", "/api/sync"])
+@pytest.mark.parametrize("saved", [None, [{"video": 0, "audio": 1}]])
+def test_a_lock_stays_when_the_rest_arrives_later(late, saved):
+    """The analysis of a long recording takes a while, and the page is usable before."""
+    lock = "setMode('find'); seekAudio(300); lockHere()"
+    _, locked, later = use("Chrome", 1, lock, 1, 12, late=late, anchors=saved)
+
+    assert locked["points"][0]["audio"] == 300
+    assert later["points"] == locked["points"]
+    assert later["playing"] and abs(later["off"]) < 0.01
+
+
+@pytest.mark.parametrize("late", ["audio=talk.wav", "/api/envelope/talk.wav"])
+def test_a_late_answer_for_another_file_is_ignored(late):
+    pick = "chooseAudio(S.media.find((m) => m.id === 'other.wav'))"
+    picked, later = use("Chrome", pick, 1, 12, late=late)
+
+    assert picked["points"] == later["points"] == []
+    assert picked["wave"] == later["wave"] == len("/api/envelope/other.wav")
+
+
+def test_page_says_that_the_analysis_failed():
+    report = use("Chrome", 5, broken="/api/envelope/talk.wav")[0]
+
+    assert "Could not analyze" in report["says"][1]
+    assert report["playing"] and abs(report["off"]) < 0.01
+
+
+def test_saved_points_do_not_wait_for_the_analysis():
+    early, later = use("Chrome", 5, 10, late="/api/envelope/")
+
+    assert early["points"] == later["points"] == [{"video": 0, "audio": 1}]
+    assert early["playing"] and abs(early["off"]) < 0.01

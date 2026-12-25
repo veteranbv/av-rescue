@@ -67,9 +67,13 @@ function stub() {
 
 const file = (id, kind) => ({ id, kind, name: id, hasAudio: true, duration: 600 });
 const answers = {
-  "/api/media": { envRate: 100, media: [file("talk.mp4", "video"), file("talk.wav", "audio")] },
-  "/api/sync?video=talk.mp4&audio=talk.wav": { anchors: browser.anchors ?? [{ video: 0, audio: 1 }] },
+  "/api/media": { envRate: 100, media: [file("talk.mp4", "video"), file("talk.wav", "audio"), file("other.wav", "audio")] },
+  "/api/sync?video=talk.mp4&audio=talk.wav": {
+    anchors: browser.anchors === undefined ? [{ video: 0, audio: 1 }] : browser.anchors,
+  },
 };
+// The answers to paths with browser.late in them take 10 s, those with browser.broken fail.
+const answer = (path) => new Promise((done) => (path.includes(browser.late) ? later(done, 10) : done()));
 const sound = new Player(browser, 600 + (browser.guess ?? 0), [true]);
 const elements = { vid: new Player({ landing: browser.picture }, 600, [true, false]) };
 const page = vm.createContext({
@@ -81,10 +85,16 @@ const page = vm.createContext({
   Audio: function () { return sound; }, Option: class {}, ResizeObserver: class { observe() {} },
   setInterval: (run, ms) => later(run, ms / 1000, ms / 1000),
   setTimeout: (run, ms) => later(run, ms / 1000), clearTimeout: forget,
-  fetch: async (path) => ({ ok: true, json: async () => answers[path] ?? {}, arrayBuffer: async () => new ArrayBuffer(0) }),
+  fetch: async (path) => {
+    await answer(path);
+    // Every analysis has its own length.
+    const arrayBuffer = async () => new ArrayBuffer(path.length);
+    return { ok: !path.includes(browser.broken), json: async () => answers[path] ?? {}, arrayBuffer };
+  },
 });
 const settle = () => new Promise(setImmediate);
-const off = () => sound.place - vm.runInContext("toAudio", page)(elements.vid.place);
+const points = () => vm.runInContext("S.anchors", page);
+const off = () => (points().length ? sound.place - vm.runInContext("toAudio", page)(elements.vid.place) : NaN);
 
 vm.runInContext(/<script>([^]*)<\/script>/.exec(readFileSync(new URL("../sync/index.html", import.meta.url)))[1], page);
 await settle();
@@ -111,7 +121,7 @@ for (const step of steps) {
     if (sound.paused || now < sound.runsFrom || Math.abs(off()) > 0.045) inStep = now - start;
   }
   reports.push({
-    inStep, off: off(), playing: !sound.paused, seeks: sound.seeks - seeks, speed: sound.speed,
+    inStep, off: off(), points: points(), wave: vm.runInContext("S.envA?.length", page), playing: !sound.paused, seeks: sound.seeks - seeks, speed: sound.speed,
     says: ["vidMsg", "syncMsg"].map((id) => elements[id]?.textContent),
     tracks: [sound, elements.vid].map((player) => player.audioTracks?.map((track) => track.enabled)),
   });
