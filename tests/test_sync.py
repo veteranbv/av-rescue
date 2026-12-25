@@ -336,17 +336,38 @@ def test_export_picks_the_aac_coder_that_finishes(sync, name):
     assert cmd[cmd.index("-aac_coder") + 1] == "fast"
 
 
-def test_export_container_choice(sync):
-    for name, expected in [
-        ("a.mov", "a.synced.mov"),
-        ("a.MP4", "a.synced.mp4"),
-        ("a.avi", "a.synced.mkv"),
-        ("a.webm", "a.synced.webm"),
-    ]:
-        assert (
-            sync.export_path(media(sync, f"/v/{name}", True, 10, None)).name == expected
-        )
+MP4, MATROSKA = "mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm"
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "expected"),
+    [
+        ("a.mov", (MP4, "prores"), "a.synced.mov"),
+        ("a.MP4", (MP4, "hevc"), "a.synced.mp4"),
+        ("a.avi", ("avi", "mpeg4"), "a.synced.mkv"),
+        ("a.webm", (MATROSKA, "vp8"), "a.synced.webm"),
+        ("a.webm", (MATROSKA, "av1"), "a.synced.webm"),
+        ("a.mkv", (MATROSKA, "h264"), "a.synced.mkv"),
+        # The name's container does not take this kind of video.
+        ("a.webm", (MATROSKA, "h264"), "a.synced.mp4"),
+        ("a.m4v", (MP4, "h264"), "a.synced.m4v"),
+        ("a.m4v", (MP4, "hevc"), "a.synced.mp4"),
+        # A browser recorded these, and the page gave them a wrong name.
+        ("a.mp4", (MATROSKA, "vp9"), "a.synced.mp4"),
+        ("a.mp4", (MATROSKA, "vp8"), "a.synced.webm"),
+        ("a.mov", (MATROSKA, "vp8"), "a.synced.webm"),
+        ("a.avi", (MATROSKA, "h264"), "a.synced.mp4"),
+    ],
+)
+def test_export_container_choice(sync, name, kind, expected):
+    video = dataclasses.replace(media(sync, f"/v/{name}", True, 10, None), kind=kind)
+    assert sync.export_path(video).name == expected
+    assert video.public()["exportName"] == expected
+
+
+def test_webm_is_exported_with_opus(sync):
     webm = media(sync, "/v/a.webm", True, 10, None)
+    webm = dataclasses.replace(webm, kind=(MATROSKA, "vp9"))
     cmd = sync.export_command(
         webm,
         media(sync, "/a/r.wav", False, 10, 8000),
@@ -417,16 +438,17 @@ def picture_times(path: Path) -> list[float]:
 
 
 @pytest.mark.parametrize("b_frames", [0, 2])
-@pytest.mark.parametrize("name", ["clip.avi", "CLIP.AVI", "clip.mpg"])
+@pytest.mark.parametrize("name", ["clip.avi", "clip.divx", "clip.mpg", "clip.MOD"])
 def test_a_file_without_picture_times_keeps_every_picture_in_place(
     sync, ffmpeg, tmp_path, name, b_frames
 ):
     """AVI and MPEG files do not store when to show each picture."""
     clip = tmp_path / name
-    codec = "mpeg2video" if name == "clip.mpg" else "mpeg4"
+    is_mpeg = name in {"clip.mpg", "clip.MOD"}
+    codec, container = ("mpeg2video", "mpeg") if is_mpeg else ("mpeg4", "avi")
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x48:r=25:d=4",
-         "-c:v", codec, "-bf", str(b_frames), str(clip)],
+         "-c:v", codec, "-bf", str(b_frames), "-f", container, str(clip)],
         check=True,
     )  # fmt: skip
     tone = write_wav(
@@ -443,7 +465,7 @@ def test_a_file_without_picture_times_keeps_every_picture_in_place(
     )
     assert done.returncode == 0, done.stderr[-2000:]
     # MPEG files start late, so the page plays a copy.
-    assert (video.played is None) == (name != "clip.mpg")
+    assert (video.played is None) == (not is_mpeg)
     for file in filter(None, [out, video.played]):
         shown = picture_times(file)
         assert len(shown) == 100
@@ -473,6 +495,25 @@ def test_a_folder_offers_camera_and_recorder_files(sync, tmp_path, monkeypatch):
         (tmp_path / name).touch()
     monkeypatch.setattr(sync, "probe", lambda path: (True, 3.0, 48_000, 0.0, ("", "")))
     assert [m.name for m in sync.discover([tmp_path])] == offered
+
+
+def test_a_cover_is_not_the_picture(sync):
+    cover, sound, film = (
+        {
+            "codec_type": "video",
+            "codec_name": "png",
+            "disposition": {"attached_pic": 1},
+        },
+        {"codec_type": "audio", "codec_name": "mp3", "sample_rate": "44100"},
+        {"codec_type": "video", "codec_name": "h264", "disposition": {}},
+    )
+    for streams, expected in [
+        ([cover, sound], (False, "mp3")),
+        ([cover, sound, film], (True, "h264")),
+    ]:
+        info = {"format": {"duration": "9"}, "streams": streams}
+        is_video, *_, (_, codec), _ = sync.parse_probe(json.dumps(info))
+        assert (is_video, codec) == expected
 
 
 def test_envelope_keeps_late_audio_in_place(sync, ffmpeg, tmp_path):
@@ -580,24 +621,31 @@ def test_a_failed_copy_leaves_nothing_and_says_what_to_do(
     assert f"late.mp4 starts at {late.start:.2f} s" in item.public()["warning"]
     said = capsys.readouterr().out
     assert reason in said
-    assert f"-c copy {tmp_path / 'late.from-zero.mp4'}" in said
+    # The same command would fail again if ffmpeg is the cause.
+    copied = "-c copy " if cause in {"disk", "folder"} else ""
+    assert f"-map 0:a:0 {copied}{tmp_path / 'late.from-zero.mp4'}" in said
     assert cause == "folder" or list(folder.iterdir()) == []
 
 
 # --- files that do not store their length ------------------------------------------------
 
 
-def endless_clip(tmp_path: Path, suffix: str, start: float = 0) -> Path:
+def endless_clip(
+    tmp_path: Path, suffix: str, start: float = 0, codecs: list[str] | None = None
+) -> Path:
     """Three seconds in a file written like a browser recording: no length in it."""
     clip = tmp_path / f"endless{suffix}"
-    codecs = {
-        ".webm": ["-c:v", "libvpx", "-c:a", "libopus", "-f", "webm"],
-        ".mkv": ["-c:v", "mpeg4", "-c:a", "aac", "-f", "matroska"],
-    }
+    codecs = (
+        codecs
+        or {
+            ".webm": ["-c:v", "libvpx", "-c:a", "libopus", "-f", "webm"],
+            ".mkv": ["-c:v", "mpeg4", "-c:a", "aac"],
+        }[suffix]
+    )
     with clip.open("wb") as file:  # ffmpeg cannot go back to add the length
         subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x48:r=5:d=3",
-             "-f", "lavfi", "-i", "sine=r=48000:d=3", *codecs[suffix],
+             "-f", "lavfi", "-i", "sine=r=48000:d=3", "-f", "matroska", *codecs,
              "-output_ts_offset", str(start), "pipe:1"],
             check=True, stdout=file,
         )  # fmt: skip
@@ -633,6 +681,45 @@ def test_a_file_without_a_length_is_played_from_a_copy_that_has_one(
     assert sync.probe(out)[1] == pytest.approx(3, abs=0.1)
 
 
+@pytest.mark.parametrize(
+    ("suffix", "video", "copied_to", "exported_to"),
+    [
+        # A page asks the browser for WebM with H.264, and gets Matroska.
+        (".webm", "libx264", ".mp4", ".mp4"),
+        # A page does not ask, and gives the file a wrong name.
+        (".mp4", "libvpx", ".webm", ".webm"),
+        (".mov", "libx264", ".mp4", ".mp4"),
+        (".mp3", None, ".mp4", None),
+        (".wav", None, ".mp4", None),
+        (".webm", None, ".mp4", None),
+    ],
+)
+def test_a_browser_recording_is_copied_whatever_its_name_is(
+    sync, ffmpeg, tmp_path, suffix, video, copied_to, exported_to
+):
+    codecs = ["-c:v", video, "-pix_fmt", "yuv420p"] if video else ["-vn"]
+    clip = endless_clip(tmp_path, suffix, codecs=[*codecs, "-c:a", "libopus"])
+    [recording] = sync.discover([clip])
+    assert recording.duration == float("inf")
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    item = sync.play_from_zero(recording, folder)
+    assert item.played.suffix == copied_to
+    assert item.duration == pytest.approx(3, abs=0.1)
+    if video:
+        out = sync.export_path(item)
+        assert out.name == f"endless.synced{exported_to}"
+        tone = write_wav(tmp_path / "t.wav", np.full(32_000, 0.3), ANALYSIS_RATE)
+        [audio] = sync.discover([tone])
+        command = sync.export_command(item, audio, [{"video": 0, "audio": 0}], out)
+        subprocess.run(command, check=True, capture_output=True)
+        # Some versions of ffmpeg shift all of them by the few milliseconds that Opus
+        # needs to start. The export has to show what the page showed.
+        shown = picture_times(item.played)
+        assert len(shown) == len(picture_times(clip))
+        assert picture_times(out) == pytest.approx(shown, abs=0.002)
+
+
 @pytest.mark.parametrize("cause", ["disk", "still endless"])
 def test_a_file_whose_length_stays_unknown_is_left_out(
     sync, ffmpeg, tmp_path, monkeypatch, capsys, cause
@@ -659,15 +746,29 @@ def test_a_file_whose_length_stays_unknown_is_left_out(
     said = capsys.readouterr().out
     assert "endless.webm does not say how long it is, so it is left out." in said
     assert reason in said
-    assert f"-c copy {tmp_path / 'endless.from-zero.webm'}" in said
+    copied = "-c copy " if cause == "disk" else ""
+    assert f"-map 0:a:0 {copied}{tmp_path / 'endless.from-zero.webm'}" in said
+
+
+def test_a_file_that_cannot_be_copied_is_converted_by_hand(
+    sync, ffmpeg, tmp_path, capsys
+):
+    """A browser can record uncompressed sound, which WebM does not take."""
+    codecs = ["-c:v", "libvpx", "-c:a", "pcm_f32le"]
+    [recording] = sync.discover([endless_clip(tmp_path, ".webm", codecs=codecs)])
+    assert sync.play_from_zero(recording, tmp_path) is None
+    by_hand = capsys.readouterr().out.splitlines()[-1]
+    subprocess.run(shlex.split(by_hand), check=True, capture_output=True)
+    [made] = sync.discover([tmp_path / "endless.from-zero.webm"])
+    assert made.duration == pytest.approx(3, abs=0.1)
+    assert sync.play_from_zero(made, tmp_path) is made
 
 
 def test_an_unknown_container_is_converted_by_hand(
     sync, ffmpeg, tmp_path, monkeypatch, capsys
 ):
     """Copying may be what failed, so the printed command does not copy."""
-    clip = late_clip(tmp_path, ".mkv").rename(tmp_path / "late.other")
-    [late] = sync.discover([clip])
+    [late] = sync.discover([late_clip(tmp_path, ".ts")])
     assert sync.play_from_zero(late, tmp_path).played.suffix == ".mp4"
 
     full = sync.shutil.disk_usage(tmp_path)._replace(free=0)
