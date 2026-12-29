@@ -305,6 +305,22 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def shield_cleanup() -> None:
+    # A first stop during normal unwinding must not interrupt unlink or rmtree.
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) is _handle_stop:
+            signal.signal(sig, signal.SIG_IGN)
+
+
+@contextlib.contextmanager
+def work_directory():
+    with tempfile.TemporaryDirectory(prefix="av-rescue-") as tmp:
+        try:
+            yield Path(tmp)
+        finally:
+            shield_cleanup()
+
+
 def main() -> None:
     args = parse_args()
     if not math.isfinite(args.loudness):
@@ -353,8 +369,7 @@ def main() -> None:
     def step(name: str) -> None:
         print(f"[{stages.index(name) + 1}/{len(stages)}] {name}", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="av-rescue-") as tmp:
-        work = Path(tmp)
+    with work_directory() as work:
         out_suffix = dst.suffix or ".wav"
         check_format(work / f"format-test{out_suffix}")
         stage = work / "0-input.wav"
@@ -431,6 +446,7 @@ def main() -> None:
             partial.replace(dst)
             published = True
         finally:
+            shield_cleanup()
             if not published:
                 partial.unlink(missing_ok=True)
 

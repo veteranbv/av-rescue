@@ -49,6 +49,12 @@ def export(sync, tmp_path, monkeypatch):
     out = tmp_path / "clip.synced.mp4"
     out.write_bytes(b"earlier export")
 
+    def signal_fake(proc, *, force):
+        if proc.poll() is None:
+            proc.kill() if force else proc.terminate()
+
+    monkeypatch.setattr(sync, "stop_group", signal_fake)
+
     def start(proc):
         spawned = threading.Event()
 
@@ -128,3 +134,35 @@ def test_cancel_removes_a_partial_the_worker_left(sync, tmp_path):
     job._partial.write_bytes(b"new bytes")
     job.cancel()
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["start", "publish"])
+def test_unselected_source_alias(sync, tmp_path, monkeypatch, late):
+    source = tmp_path / "clip.synced.MP4"
+    out = tmp_path / "clip.synced.mp4"
+    job = sync.ExportJob([tmp_path / "clip.mp4", tmp_path / "sound.wav", source])
+
+    def alias():
+        source.write_bytes(b"original")
+        if not out.exists():  # Case-sensitive CI
+            out.hardlink_to(source)
+
+    def encode(cmd, **kwargs):
+        if late:
+            alias()
+        Path(cmd[-1]).write_bytes(b"export")
+        return FakeFfmpeg()
+
+    monkeypatch.setattr(sync.subprocess, "Popen", encode)
+    if late:
+        job.start(["ffmpeg", str(out)], out, 1)
+        job._thread.join(5)
+        assert job.status()["state"] == "error"
+    else:
+        alias()
+        with pytest.raises(sync.ApiError) as exc:
+            job.start(["ffmpeg", str(out)], out, 1)
+        assert exc.value.status == 409
+    assert out.samefile(source)
+    assert source.read_bytes() == b"original"
+    assert not list(tmp_path.glob(".*.partial-*"))
