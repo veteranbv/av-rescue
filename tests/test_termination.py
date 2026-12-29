@@ -548,3 +548,75 @@ def test_restore_still_writes_every_format_that_worked(tmp_path, ffmpeg, name):
     )
     assert proc.returncode == 0, output
     assert (tmp_path / name).stat().st_size > 1000
+
+
+@pytest.mark.parametrize("where", ["unlink", "rmtree"])
+def test_stop_during_failed_restore_cleanup(tmp_path, ffmpeg, monkeypatch, where):
+    tools = _fake_restore_bin(tmp_path, shutil.which("ffmpeg"), "exit 1")
+    if where == "rmtree":
+        (tools / "deep-filter").write_text("#!/bin/sh\nexit 1\n")
+    # Deliver the first stop precisely as Python starts removing the file or tree.
+    event, pattern = (
+        ("os.remove", ".partial-")
+        if where == "unlink"
+        else ("shutil.rmtree", "av-rescue-")
+    )
+    (tmp_path / "sitecustomize.py").write_text(
+        f"""
+import os, sys, signal
+def stop(event, args):
+    if event == {event!r} and {pattern!r} in str(args[0]):
+        open({str(tmp_path / "hit")!r}, "w").close()
+        os.kill(os.getpid(), signal.SIGTERM)
+sys.addaudithook(stop)
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    dst = tmp_path / "out.wav"
+    dst.write_bytes(b"original")
+    proc = _restore(tmp_path, "-o", str(dst))
+    output, _ = proc.communicate(timeout=15)
+    assert (tmp_path / "hit").exists(), output
+    assert not list(tmp_path.glob(".*.partial-*"))
+    assert not list((tmp_path / "scratch").iterdir())
+    assert dst.read_bytes() == b"original"
+    assert proc.returncode != 0
+
+
+def test_stop_during_envelope(tmp_path):
+    pid = tmp_path / "analysis.pid"
+    wrapper = tmp_path / "ffmpeg"
+    wrapper.write_text(f'#!/bin/sh\ntrap "" TERM\necho $$ > "{pid}"\nexec sleep 60\n')
+    wrapper.chmod(0o755)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import signal, sync
+from pathlib import Path
+signal.signal(signal.SIGTERM, sync._handle_stop)
+item = sync.Media("a", Path("a.wav"), "a.wav", False, 1, 8000)
+sync.serve(sync.App([item]), 0, False)
+""",
+        ],
+        cwd=ROOT / "sync",
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        url = proc.stdout.readline().split()[3]
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", urllib.parse.urlsplit(url).port, timeout=5
+        )
+        conn.request("GET", "/api/envelope/a")
+        _wait(lambda: pid.exists() and pid.read_text().strip(), 5, "no decoder")
+        proc.terminate()
+        assert proc.wait(timeout=10) == 143
+        assert not _alive(int(pid.read_text()))
+    finally:
+        _stop(proc)
+        if pid.exists() and pid.read_text().strip() and _alive(int(pid.read_text())):
+            os.kill(int(pid.read_text()), signal.SIGKILL)

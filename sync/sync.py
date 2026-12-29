@@ -367,7 +367,64 @@ def copy_suffix(item: Media) -> str:
     return ".mp4" if takes[".mp4"] else ".webm"
 
 
-def play_from_zero(item: Media, folder: Path) -> Media | None:
+def stop_group(proc: subprocess.Popen, *, force: bool) -> None:
+    """A wrapper can exit while its child still holds the progress pipe."""
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+    elif force:
+        proc.kill()
+    else:
+        proc.terminate()
+
+
+class Children:
+    """Serialize ffmpeg launches with closing the server to new work."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[subprocess.Popen] = set()
+        self._closed = False
+
+    @contextlib.contextmanager
+    def run(self, cmd: list[str], **kwargs):
+        with self._lock:
+            if self._closed:
+                raise ApiError(
+                    HTTPStatus.SERVICE_UNAVAILABLE, "server is shutting down"
+                )
+            proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+            self._active.add(proc)
+        try:
+            yield proc
+            if proc.returncode is None:
+                proc.wait()
+        except BaseException:
+            stop_group(proc, force=True)
+            proc.wait()
+            raise
+        finally:
+            with self._lock:
+                self._active.discard(proc)
+
+    def close(self, encoder: subprocess.Popen | None) -> None:
+        with self._lock:
+            self._closed = True
+            active = self._active.copy()
+        for proc in active:
+            if proc is encoder and proc.poll() is None:
+                stop_group(proc, force=False)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            stop_group(proc, force=True)
+            proc.wait()
+
+
+def play_from_zero(
+    item: Media, folder: Path, children: Children | None = None
+) -> Media | None:
     """Give the page a copy if it cannot play the file as the export has it.
 
     The copy starts at 0, has a length and has an index. The tracks of a recorder
@@ -415,14 +472,15 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
             problem = f"not enough free disk space in {folder.parent}"
         else:
             quiet = ["-hide_banner", "-nostdin", "-v", "error"]
-            done = subprocess.run(
+            with (children or Children()).run(
                 [cmd[0], *quiet, *cmd[1:]],
-                check=False,
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 errors="replace",
-            )
-            info = None if done.returncode else probe(copy)
+            ) as proc:
+                _, stderr = proc.communicate()
+            info = None if proc.returncode else probe(copy)
             if (
                 info
                 and info[0] == item.is_video
@@ -430,7 +488,7 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
                 and abs(info[3]) <= MAX_START_S
             ):
                 return replace(item, played=copy, duration=info[1])
-            problem = (done.stderr.strip().splitlines() or ["the copy is unusable"])[-1]
+            problem = (stderr.strip().splitlines() or ["the copy is unusable"])[-1]
             copyable = False
     except OSError as e:
         problem = str(e)
@@ -458,7 +516,9 @@ def play_from_zero(item: Media, folder: Path) -> Media | None:
 # --- analysis ---------------------------------------------------------------
 
 
-def envelope(path: Path, tracks: int = 0) -> np.ndarray:
+def envelope(
+    path: Path, tracks: int = 0, children: Children | None = None
+) -> np.ndarray:
     """Speech-band loudness in dB, ENV_RATE frames per second."""
     hop = DECODE_RATE // ENV_RATE
     chain = [*mix_tracks(tracks), FROM_ZERO, "highpass=f=150", "lowpass=f=3800"]
@@ -484,7 +544,9 @@ def envelope(path: Path, tracks: int = 0) -> np.ndarray:
     ]
     power, rest = [], np.empty(0, np.float32)
     with tempfile.TemporaryFile() as errors:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors) as proc:
+        with (children or Children()).run(
+            cmd, stdout=subprocess.PIPE, stderr=errors
+        ) as proc:
             while chunk := proc.stdout.read(hop * 4 * 8192):
                 x = np.concatenate([rest, np.frombuffer(chunk, np.float32)])
                 whole = len(x) // hop * hop
@@ -871,6 +933,7 @@ class ExportJob:
     """One ffmpeg export at a time, with progress for the page to poll."""
 
     def __init__(self, sources: list[Path] | None = None) -> None:
+        self.children = Children()
         self._sources = sources or []  # never deleted, whatever their name
         self._lock = threading.Lock()
         self._status: dict = {"state": "idle"}
@@ -884,15 +947,9 @@ class ExportJob:
         with self._lock:
             self._cancelled = True
             proc, partial, thread = self._proc, self._partial, self._thread
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        self.children.close(proc)
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5)
+            thread.join()
         with self._lock:
             remaining = self._partial or partial
             self._proc = None
@@ -907,7 +964,15 @@ class ExportJob:
         with self._lock:
             return dict(self._status)
 
+    def check_output(self, out: Path) -> None:
+        for source in self._sources:
+            if out == source or (
+                out.exists() and source.exists() and out.samefile(source)
+            ):
+                raise ApiError(HTTPStatus.CONFLICT, f"{out.name} is one of the sources")
+
     def start(self, cmd: list[str], out: Path, duration: float) -> None:
+        self.check_output(out)
         # Another server may be exporting this video too.
         partial = out.with_name(
             f".{out.stem}.partial-{secrets.token_hex(4)}{out.suffix}"
@@ -956,7 +1021,7 @@ class ExportJob:
                 seen, since = now, time.monotonic()
             elif time.monotonic() - since >= EXPORT_STALL_SECONDS:
                 stuck.set()
-                proc.kill()
+                stop_group(proc, force=True)
                 return
 
     def _run(self, cmd: list[str], partial: Path, out: Path, duration: float) -> None:
@@ -989,14 +1054,16 @@ class ExportJob:
     def _ffmpeg(
         self, argv: list[str], partial: Path, out: Path, duration: float
     ) -> None:
-        with tempfile.TemporaryFile() as errors:
+        with tempfile.TemporaryFile() as errors, contextlib.ExitStack() as stack:
             with self._lock:
                 if self._cancelled:
                     self._partial = None
                     self._status.update(state="error", error="export cancelled")
                     return
-                proc = subprocess.Popen(
-                    argv, stdout=subprocess.PIPE, stderr=errors, text=True
+                proc = stack.enter_context(
+                    self.children.run(
+                        argv, stdout=subprocess.PIPE, stderr=errors, text=True
+                    )
                 )
                 self._proc = proc
             assert proc.stdout is not None
@@ -1014,6 +1081,7 @@ class ExportJob:
                 proc.wait()
             finally:
                 ended.set()
+            stack.close()
             log = last_lines(errors)
             with self._lock:
                 if self._cancelled:
@@ -1023,6 +1091,7 @@ class ExportJob:
                     self._status.update(state="error", error="export cancelled")
                     return
                 if proc.returncode == 0:
+                    self.check_output(out)
                     partial.replace(out)
                     self._proc = None
                     self._partial = None
@@ -1166,9 +1235,9 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
 
 
 class App:
-    def __init__(self, media: list[Media]):
+    def __init__(self, media: list[Media], export: ExportJob | None = None):
         self.media = {m.id: m for m in media}
-        self.export = ExportJob([m.path for m in media])
+        self.export = export or ExportJob([m.path for m in media])
         self._envelopes: dict[str, np.ndarray] = {}
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._locks_guard = threading.Lock()
@@ -1194,7 +1263,9 @@ class App:
             lock = self._locks[item.id]
         with lock:
             if item.id not in self._envelopes:
-                self._envelopes[item.id] = envelope(item.path, item.tracks)
+                self._envelopes[item.id] = envelope(
+                    item.path, item.tracks, self.export.children
+                )
             return self._envelopes[item.id]
 
 
@@ -1418,10 +1489,11 @@ def main() -> None:
         prefix="av-sync-", ignore_cleanup_errors=True
     ) as folder:
         try:
-            played = [play_from_zero(m, Path(folder)) for m in media]
+            export = ExportJob([m.path for m in media])
+            played = [play_from_zero(m, Path(folder), export.children) for m in media]
             media = [m for m in played if m]
             need_pair(media)
-            serve(App(media), args.port, not args.no_browser)
+            serve(App(media, export), args.port, not args.no_browser)
         except KeyboardInterrupt:
             sys.exit(128 + signal.SIGINT)
         finally:

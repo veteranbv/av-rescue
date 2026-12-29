@@ -1316,6 +1316,8 @@ def test_export_job_cancel_after_nonzero_exit_removes_partial(
     entered_wait = threading.Event()
     release_wait = threading.Event()
 
+    monkeypatch.setattr(sync, "stop_group", lambda proc, force: None)
+
     class FakeProc:
         def __init__(self):
             self.stdout = iter([])
@@ -1357,6 +1359,8 @@ def test_export_job_cancel_blocks_post_cancel_commit(sync, tmp_path, monkeypatch
     out.write_bytes(b"previous-good-export")
     ready_to_commit = threading.Event()
     release_commit = threading.Event()
+
+    monkeypatch.setattr(sync, "stop_group", lambda proc, force: None)
 
     class FakeProc:
         def __init__(self):
@@ -1511,7 +1515,7 @@ def test_stuck_export_is_stopped_when_its_file_cannot_be_read(
     monkeypatch.setattr(sync, "EXPORT_STALL_SECONDS", 0.4)
     (tmp_path / "file").write_text("")
     ended, stuck = threading.Event(), threading.Event()
-    with subprocess.Popen(["sleep", "30"]) as proc:
+    with subprocess.Popen(["sleep", "30"], start_new_session=True) as proc:
         try:
             sync.ExportJob()._stop_if_stuck(
                 proc, tmp_path / "file" / "partial.mp4", ended, stuck
